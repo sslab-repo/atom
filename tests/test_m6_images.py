@@ -6,6 +6,7 @@ from atom.core.ingest import fingerprint
 from atom.core.run import run_package
 from atom.core.task_inference import infer
 from atom.data import DatasetPackage, pack_images
+from atom.errors import AtomError
 
 PNG_STUB = bytes.fromhex("89504e470d0a1a0a") + b"atomtest" * 4  # not decodable; v0 profiles metadata only
 
@@ -34,7 +35,7 @@ def test_image_adp_fingerprint(image_adp):
 
 
 def test_image_run_gated_gracefully(image_adp, tmp_path):
-    with pytest.raises(SystemExit, match="foundation adapters"):
+    with pytest.raises(AtomError, match="foundation adapters"):
         run_package(str(image_adp), wall_clock_s=10, out_root=str(tmp_path))
 
 

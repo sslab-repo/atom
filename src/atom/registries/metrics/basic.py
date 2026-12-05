@@ -47,6 +47,13 @@ HIGHER_IS_BETTER = {
 }
 
 
+def metric_value(metric: str, oriented: float) -> float:
+    """Undo the search orientation: scores are stored so that higher is always
+    better (loss metrics negated); this returns the metric's own value. Not
+    `abs()` — r2 and silhouette are higher-is-better and can be negative."""
+    return oriented if HIGHER_IS_BETTER.get(metric, True) else -oriented
+
+
 @register
 class ClusteringMetrics(_MetricBundle):
     def declares(self) -> Declaration:
@@ -88,11 +95,21 @@ class ClassificationMetrics(_MetricBundle):
             "balanced_accuracy": float(sk.balanced_accuracy_score(y, pred)),
             "f1_macro": float(sk.f1_score(y, pred, average="macro")),
         }
-        proba, classes = data.get("proba"), data.get("classes")
-        if proba is not None and classes is not None and len(classes) == 2:
-            pos_idx = 1
-            out["roc_auc"] = float(sk.roc_auc_score((np.asarray(y) == classes[pos_idx]).astype(int),
-                                                    proba[:, pos_idx]))
+        # roc_auc is defined whenever the truth is binary. A model without
+        # probabilities (perceptron) is ranked by its hard labels — the AUC of
+        # a 0/1 score, i.e. balanced accuracy — so every method on a binary
+        # task is compared on the SAME metric, never accuracy vs AUC.
+        y_str = np.asarray(y).astype(str)
+        truth = np.unique(y_str)
+        if len(truth) == 2:
+            proba, classes = data.get("proba"), data.get("classes")
+            if (proba is not None and classes is not None and len(classes) == 2
+                    and {str(c) for c in classes} == set(truth.tolist())):
+                pos, score = str(classes[1]), np.asarray(proba, dtype=float)[:, 1]
+            else:
+                pos = str(truth[1])
+                score = (np.asarray(pred).astype(str) == pos).astype(float)
+            out["roc_auc"] = float(sk.roc_auc_score((y_str == pos).astype(int), score))
         return out
 
 

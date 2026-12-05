@@ -8,6 +8,7 @@ import pytest
 
 from atom.data import DatasetPackage, pack_csv
 from atom.data.packager import resolve_split
+from atom.errors import AtomError
 
 
 def test_resolve_split_default_custom_auto():
@@ -78,6 +79,7 @@ def test_expanded_classifier_set_registered():
 
 def test_methods_filter_restricts_and_rejects_unknown(tmp_path):
     import csv
+
     from atom.core.run import run_package
     csvp = tmp_path / "d.csv"
     rng = __import__("random").Random(0)
@@ -94,6 +96,6 @@ def test_methods_filter_restricts_and_rejects_unknown(tmp_path):
                       kb_root=str(tmp_path / "kb"), only_methods={"gaussian-naive-bayes"})
     assert out.n_trials > 0   # ran with just the one method
 
-    with pytest.raises(SystemExit, match="unknown"):
+    with pytest.raises(AtomError, match="unknown"):
         run_package(str(pkg), wall_clock_s=5, out_root=str(tmp_path / "r2"),
                     kb_root=str(tmp_path / "kb"), only_methods={"nope"})

@@ -17,6 +17,7 @@ _registries: dict[ModuleKind, dict[tuple[str, str], Module]] = {k: {} for k in M
 # Lifecycle per ADR-0007: in-tree modules are stable; external drop-ins ENTER
 # as experimental and are promoted via the gate, never by self-declaration.
 _lifecycle: dict[tuple[ModuleKind, str, str], str] = {}
+_discovered: set[str] = set()  # entry points already loaded (discover is idempotent)
 
 
 class DuplicateModuleError(RuntimeError):
@@ -50,10 +51,16 @@ def lifecycle_of(module: Module) -> str:
 
 def discover() -> int:
     """Load external modules from the `atom.modules` entry-point group.
-    Drop-ins always enter as EXPERIMENTAL (ADR-0007). Returns the count."""
+    Drop-ins always enter as EXPERIMENTAL (ADR-0007). Returns the number of
+    modules newly loaded — calling it again is a no-op, so both `atom modules`
+    and `atom run --include-experimental` can call it."""
     count = 0
     for ep in entry_points(group=ENTRY_POINT_GROUP):
+        key = getattr(ep, "value", None) or repr(ep)
+        if key in _discovered:
+            continue
         register(ep.load(), lifecycle="experimental")
+        _discovered.add(key)
         count += 1
     return count
 

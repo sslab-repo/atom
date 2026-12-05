@@ -98,14 +98,18 @@ ATOM's meta-KB (`--kb`) is an append-only `records.jsonl` that warm-starts futur
 runs from similar past ones. Many array tasks appending to the **same** file
 concurrently can interleave and drop records. Two safe options:
 
-- **Per-task KB (recommended):** `--kb "$KBROOT/task-$SLURM_ARRAY_TASK_ID"`.
-  No write contention. After the array finishes, concatenate them into the
-  shared KB (records are versioned JSONL, so `cat` merges cleanly) — see
-  [`scripts/slurm/merge_kb.sh`](../scripts/slurm/merge_kb.sh). Future batches then
-  warm-start from the merged history.
-- **Read-only shared KB:** point every task at a pre-built shared KB and discard
-  in-batch writes. Simplest when you don't need cross-dataset learning within a
-  batch.
+- **Per-task KB + read-only shared KB (what the array script does):**
+  `--kb "$KBROOT/task-$SLURM_ARRAY_TASK_ID" --kb-shared "$SHARED_KB"`.
+  Each task **writes** only its own KB (no contention) and **reads** the shared
+  one for warm-starts (`--kb-shared` is never written). After the array
+  finishes, [`scripts/slurm/merge_kb.sh`](../scripts/slurm/merge_kb.sh) folds the
+  per-task KBs into the shared KB, so the next batch warm-starts from the merged
+  history. The merge drops exact duplicates, so it is safe to run more than once.
+- **Shared KB only:** `--kb-shared "$SHARED_KB"` with a throwaway `--kb` — tasks
+  learn from history but contribute nothing back.
+
+Without `--kb-shared`, a task only ever sees its own `--kb` directory: merging
+into a shared store that no task reads does not warm-start anything.
 
 Also give each dataset its **own `--out`** (`--out "$RESULTS/<name>"`); run dirs
 are timestamped, so this only keeps results tidy.
@@ -133,6 +137,7 @@ MANIFEST=${MANIFEST:-scripts/slurm/datasets.tsv}
 RESULTS=${RESULTS:-$HOME/atom/runs}
 KBROOT=${KBROOT:-$HOME/atom/kb-array}
 export ATOM_HOME=${ATOM_HOME:-$HOME/atom/home}
+SHARED_KB=${SHARED_KB:-$ATOM_HOME/metakb}  # read by every task, written only by merge_kb.sh
 export PATH="$ATOM_ROOT/bin:$PATH"        # installer launcher; or `source .venv/bin/activate`
 
 # --- bound threads to the allocation ---
@@ -160,7 +165,7 @@ tsk=();  [ -n "${task:-}"   ] && tsk=(--task "$task")
 echo "[$name] package=$package budget=${budget}s cpus=${SLURM_CPUS_PER_TASK:-?}"
 atom run "$package" ${targ[@]+"${targ[@]}"} ${tsk[@]+"${tsk[@]}"} \
     --time-budget "${budget:-120}" --max-rows "${maxrows:-2000000}" \
-    --out "$outdir" --kb "$KBROOT/task-$SLURM_ARRAY_TASK_ID" \
+    --out "$outdir" --kb "$KBROOT/task-$SLURM_ARRAY_TASK_ID" --kb-shared "$SHARED_KB" \
     --seed 0 --yes
 
 touch "$outdir/.done"    # idempotency marker for re-runs / requeue
@@ -192,9 +197,13 @@ batch warm-starts from everything learned. [`scripts/slurm/merge_kb.sh`](../scri
 set -euo pipefail
 KBROOT=${KBROOT:-$HOME/atom/kb-array}
 SHARED=${SHARED:-${ATOM_HOME:-$HOME/atom/home}/metakb}
-mkdir -p "$SHARED"
-cat "$KBROOT"/task-*/records.jsonl >> "$SHARED/records.jsonl" 2>/dev/null || true
-echo "merged $(cat "$KBROOT"/task-*/records.jsonl 2>/dev/null | wc -l) records into $SHARED"
+mkdir -p "$SHARED"; touch "$SHARED/records.jsonl"
+tmp=$(mktemp "$SHARED/records.jsonl.XXXXXX")
+# shared first, then every task file; exact duplicates dropped (re-run safe)
+cat "$SHARED/records.jsonl" "$KBROOT"/task-*/records.jsonl 2>/dev/null \
+    | awk 'NF && !seen[$0]++' > "$tmp" || true
+mv "$tmp" "$SHARED/records.jsonl"
+echo "shared KB now holds $(wc -l < "$SHARED/records.jsonl") record(s)"
 ```
 
 Chain it after the array with a dependency:

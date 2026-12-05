@@ -35,9 +35,7 @@ class Budget:
             return False
         if self.elapsed >= self.search_deadline_s:
             return True
-        if self.max_trials is not None and self.trials_done >= self.max_trials:
-            return True
-        return False
+        return self.max_trials is not None and self.trials_done >= self.max_trials
 
     def estimate(self) -> dict[str, float]:
         """Elapsed / total for progress + estimated end (ADR-0006)."""

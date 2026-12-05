@@ -91,16 +91,47 @@ Hard invariants (never break):
     timeseries needs `--time`/`--group`.
 - `atom fetch kaggle:<slug> …` (needs `[kaggle]`), `atom pack-images <folder>`.
 - `atom run <pkg> [--target] [--task] [--time-budget S] [--max-trials]
-  [--max-rows] [--out] [--kb] [--methods A,B,C] [--seed] [--yes]
-  [--include-experimental]`
+  [--max-rows] [--out] [--kb] [--kb-shared DIR] [--methods A,B,C] [--seed] [--yes]
+  [--include-experimental] [--no-verify]`
   - `--methods` restricts the search (unknown name errors with the list).
+  - `--kb-shared`: read-only extra meta-KB (warm-start only; repeatable).
+  - Preflight before the confirm gate: checksum verify (`--no-verify` skips),
+    unknown `--target` rejected with a hint, supervised task needs a target.
+  - Library API: `run_package` raises `atom.errors.AtomError` (never
+    `SystemExit`); the CLI prints `error: …` and exits 1.
 - `atom modules list|verify`.
 
 ### Class balancing & imbalance
 Classifiers whose `fit` accepts `sample_weight` carry a `class_balance`
 search dim (`none|balanced`); the run shell applies balanced sample_weight
 (`_Supervised.run`). Binary threshold tuning is report-only in `metrics.json`
-(`decision_threshold`). Relative-imbalance advisory fires for minority <20%.
+(`decision_threshold`); it is chosen and accepted on VAL only, then the test
+numbers at it are reported unconditionally. Relative-imbalance advisory fires
+for minority <20%.
+
+### Invariants worth knowing (2026-12 review fixes)
+- **One metric per run.** `Evaluator.oriented` raises if the primary metric is
+  missing — no fallback to another metric. Binary truth always yields `roc_auc`
+  (hard-label models: AUC of 0/1 = balanced accuracy). Use
+  `metrics.basic.metric_value(metric, oriented)` to display a score, never `abs()`.
+- **Class count is settled at load** (`run._resolve_classes`) from train∪val
+  labels; the fingerprint's count is only a (whole-split, spread) sample.
+- **Categories and labels are stripped** in both profiler and loader.
+- **`atom pack` types a column from all of its values**; one non-numeric cell
+  → stored as string (lossless), the profiler decides numeric-vs-categorical.
+- **`load_matrix` refuses unknown columns** (pyarrow would silently drop them
+  and index -1 would pick the last column).
+- **Sequence models** carry the `sequence` tag: searched only when
+  `train.seq_shape` is set or they are named in `--methods`.
+- **Label-encoded methods** (`ENCODE_LABELS`, xgboost): `artifacts["classes"]`
+  holds the real labels; `amp._decode_int_labels` makes the ONNX graph emit them.
+- **Search**: methods round-robin across batches (`_next_methods`); cost
+  extrapolation uses `ResourceHints.cost_exponent`; `_deadline` (SIGALRM)
+  interrupts a trial that overruns the whole budget once a result exists.
+- **Provenance is live**: `RunWriter` is created before the search, trials are
+  flushed as they finish, `run.json.status` is running/complete/failed.
+- **macOS**: `torch_deep` sets `torch.set_num_threads(1)` — torch and sklearn
+  each ship a libomp and segfault when both run multi-threaded in one process.
 
 ### Time-series (ADR-0008 Phase 2)
 `pack_timeseries_csv` groups by `--group`, orders by `--time`, one row per

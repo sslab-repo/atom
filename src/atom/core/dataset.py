@@ -17,8 +17,14 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from atom.core.ingest.profiler import (Fingerprint, column_to_pylist,
-    datetime_features, datetime_parts, is_missing, parse_numeric)
+from atom.core.ingest.profiler import (
+    Fingerprint,
+    column_to_pylist,
+    datetime_features,
+    datetime_parts,
+    is_missing,
+    parse_numeric,
+)
 from atom.data.package import DatasetPackage
 
 
@@ -48,8 +54,8 @@ MAX_ONEHOT_COLUMNS = 256
 
 def select_features(
     fp: Fingerprint, target: str | None
-) -> tuple[list[str], dict[str, list[str]], dict[str, str]]:
-    """(numeric_features, {categorical: vocabulary}, dropped).
+) -> tuple[list[str], dict[str, list[str]], dict[str, str], dict[str, str]]:
+    """(numeric_features, {categorical: vocabulary}, dropped, {datetime: format}).
 
     Categorical vocabularies come from the fingerprint, which profiles the
     TRAIN split only — one-hot expansion against them is leak-free. Total
@@ -102,6 +108,15 @@ def load_matrix(
 
     with pkg.source.open(member) as fh:
         pf = pq.ParquetFile(fh)
+        # pyarrow silently ignores unknown column names, and a missing column
+        # then resolves to index -1 (= the LAST column) below — so a mistyped
+        # target would train on some other column. Refuse instead.
+        present = set(pf.schema_arrow.names)
+        absent = [c for c in columns if c not in present]
+        if absent:
+            what = "target column" if target in absent else "column(s)"
+            raise ValueError(f"{what} {', '.join(repr(c) for c in absent)} not in {member} "
+                             f"(has: {', '.join(sorted(present)[:20])})")
         total = pf.metadata.num_rows
         take_frac = 1.0 if not max_rows else min(1.0, max_rows / max(total, 1))
         rng = np.random.default_rng(seed)
@@ -110,7 +125,7 @@ def load_matrix(
             if take_frac >= 1.0:
                 chunks.append(batch)
                 continue
-            k = int(round(batch.num_rows * take_frac))
+            k = round(batch.num_rows * take_frac)
             if k <= 0:
                 continue
             idx = np.sort(rng.choice(batch.num_rows, size=k, replace=False))

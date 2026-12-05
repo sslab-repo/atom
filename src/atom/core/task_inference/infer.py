@@ -123,5 +123,6 @@ def _attach_metric(spec: TaskSpec) -> None:
         # roc_auc only when the class count is KNOWN to be 2; unknown -> f1_macro
         TaskFamily.CLASSIFICATION: "roc_auc" if spec.n_classes == 2 else "f1_macro",
         TaskFamily.REGRESSION: "rmse",
+        TaskFamily.CLUSTERING: "silhouette",
     }
     spec.primary_metric = defaults.get(spec.family, decl.category or decl.name)

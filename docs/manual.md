@@ -232,8 +232,8 @@ evaluation → writes the model package + provenance.
 ```bash
 atom run <pkg> [--target COL] [--task FAMILY] [--time-budget S]
                [--max-trials N] [--min-trials N] [--max-rows N]
-               [--out DIR] [--kb DIR] [--seed N] [--yes]
-               [--include-experimental]
+               [--out DIR] [--kb DIR] [--kb-shared DIR] [--seed N] [--yes]
+               [--methods A,B,C] [--include-experimental] [--no-verify]
 ```
 
 | Option | Default | Meaning |
@@ -247,9 +247,11 @@ atom run <pkg> [--target COL] [--task FAMILY] [--time-budget S]
 | `--max-rows N` | 100000 | cap training rows loaded (spread across the file) |
 | `--out DIR` | `runs` | where run outputs are written |
 | `--kb DIR` | `$ATOM_HOME/metakb` or `~/.atom/metakb` | meta-knowledge base (warm-starts from similar past runs) |
+| `--kb-shared DIR` | none | extra meta-KB to warm-start from but **never write** (repeatable) — e.g. a shared lab KB next to a per-job `--kb` |
 | `--seed N` | 0 | RNG seed — runs are deterministic |
 | `--yes`, `-y` | off | skip the interactive confirm gate (non-interactive/CI) |
-| `--include-experimental` | off | let unpromoted modules join the search |
+| `--include-experimental` | off | load external drop-in modules (entry points) and let unpromoted modules join the search |
+| `--no-verify` | off | skip checking the processed splits against the manifest checksums |
 | `--methods A,B,C` | all | restrict the search to these methods (comma-separated); unknown names error with the available list |
 
 **The confirm gate.** Before spending budget, ATOM prints the inferred task
@@ -257,6 +259,27 @@ atom run <pkg> [--target COL] [--task FAMILY] [--time-budget S]
 target leakage, or ordinal-target hints) and asks for confirmation. In a
 non-interactive shell (pipe/cron/Slurm) it auto-proceeds; pass `--yes` to skip
 it explicitly.
+
+**Before the gate**, ATOM checks everything that would make the run pointless,
+and stops with a one-line `error:` (exit status 1) instead of a traceback:
+
+- the processed splits are hashed against the manifest checksums (a mismatch
+  means the file changed since packing — re-pack, or pass `--no-verify`);
+- a `--target` that is not a column of the package is rejected with a
+  "did you mean …?" hint — it is never silently replaced by another column;
+- a supervised task (`--task classification|regression`) without a target, and
+  unsupported modalities, are refused up front.
+
+From Python, `run_package(...)` raises `atom.errors.AtomError` for these and for
+"no successful trials"; it never calls `sys.exit`.
+
+**Budget enforcement.** A trial is admitted only if its estimated cost fits the
+remaining search window (the estimate scales with each method's declared cost
+growth, e.g. quadratic for kernel SVM). Once the run has a usable result, a trial
+that still overruns the whole budget is interrupted and recorded as an error
+(`TrialTimeout`). The interruption is best-effort: it stops fits that iterate in
+Python (boosting rounds, epochs) but cannot break into one long native call, so
+treat `--time-budget` as a target, not a hard real-time limit.
 
 ```bash
 atom run packages/sales --time-budget 120 --yes
@@ -289,9 +312,9 @@ tag on any method that never reached full data — then the result summary:
     roc_auc=0.8637  acc=0.8272  bal_acc=0.7953  f1_macro=0.8044   neural-net-mlp           (160 trial(s))   -> final val 0.8645
     roc_auc=0.8583  acc=0.8080  bal_acc=0.7832  f1_macro=0.7872   linear-discriminant-analysis  (298 trial(s))
     ...
-    roc_auc=0.7519  acc=0.6982  bal_acc=0.6564  f1_macro=0.6423   conv1d-classifier        (152 trial(s) @f0.1)
+    roc_auc=0.7519  acc=0.6982  bal_acc=0.6564  f1_macro=0.6423   decision-tree            (152 trial(s) @f0.1)
     skipped  support-vector-machine  — <most-common error line for that method>
-    skipped  lstm-classifier         — not reached within the time/trial budget
+    skipped  adaboost                — not reached within the time/trial budget
 (sorted by cross-validated search score; '-> final val' = the finalist re-scored on the held-out val split after a full-data refit — the number selection used.)
 (* = chosen into the final model (greedy blend) by that held-out score, so it can rank differently from the leaderboard.)
 === result ===
@@ -338,7 +361,7 @@ accurate. `atom modules list` prints the live set; the stable built-ins are:
 | Task family | Methods searched |
 |---|---|
 | classification (tabular) | logistic-regression, sgd-classifier, perceptron, linear/quadratic-discriminant-analysis, gaussian-naive-bayes, k-nearest-neighbors, support-vector-machine, decision-tree, random-forest, extra-trees, adaboost, gradient-boosting, hist-gradient-boosting, **neural-net-mlp** (feed-forward neural network) |
-| classification (raw time-series) | **conv1d-classifier**, **lstm-classifier** — PyTorch deep tier, added when the package is `--type timeseries --ts-layout raw` and PyTorch is installed |
+| classification (raw time-series) | **conv1d-classifier**, **lstm-classifier** — PyTorch deep tier, added when the package is `--type timeseries --ts-layout raw` and PyTorch is installed (on any other package they run only when named with `--methods`) |
 | regression | ridge, random-forest-reg, hist-gradient-boosting-reg |
 | clustering | kmeans, gaussian-mixture |
 | anomaly-detection | isolation-forest, lof-novelty |
@@ -356,7 +379,12 @@ are generative models, not classifiers, so ATOM does not search them.
 The **deep tier is optional**: `conv1d-classifier`/`lstm-classifier` register
 only when `import torch` succeeds. On a machine without PyTorch they are simply
 absent and the classical tier runs unchanged. `xgboost`/`lightgbm` register
-automatically if installed (`pip install 'atom-ai[boosted]'`).
+automatically if installed (`pip install 'atom-ai[boosted]'`); the same extra
+brings `onnxmltools`, which is what lets them export to ONNX.
+
+Methods take turns: every batch continues round-robin where the last one
+stopped, so each method is tried once before any is tried twice — a short budget
+covers the whole field instead of resampling the first few.
 
 Restrict the search to specific methods with `atom run --methods A,B,C` — useful
 to compare a shortlist or avoid diluting the budget across all 15 classifiers:
@@ -380,11 +408,17 @@ runs/sales-20260819-101112/
 ├── metrics.json           # primary metric, final kind, val + locked-test
 │                          #   metrics, all candidate scores
 ├── provenance/
-│   ├── run.json           # package id, task, budget, data shape, phase
-│   │                      #   timings, leak warnings, seed
+│   ├── run.json           # status, package id, task, budget, data shape,
+│   │                      #   phase timings, leak warnings, seed
 │   └── trials.jsonl       # one line per trial (config, score, cost)
 └── README.md              # one-line human summary
 ```
+
+The directory and `provenance/` are created **before** the search starts, and
+`trials.jsonl` is appended as each trial finishes. `run.json` carries a `status`:
+`running` → `complete`, or `failed` with the `error` — so a run that fails, or a
+job the scheduler kills, still leaves its record. Two runs started in the same
+second get distinct directories (`…-101112`, `…-101112-2`).
 
 `deployable: true` in `manifest.json` means the ONNX graph was verified to
 reproduce the trained model's outputs (the parity gate). This covers both the
@@ -424,13 +458,23 @@ outputs = sess.run(None, {"X": X})
     the graph is a self-contained raw→proba net; derive the label yourself with
     `label_map[probabilities.argmax(axis=1)]`.
   - Regression graphs output `["prediction"]`.
-  - In every case the class order is `signature.label_map`.
+  - In every case the class order is `signature.label_map`. Each entry of
+    `graphs` also lists its own `classes` (the order of that graph's probability
+    columns) — identical to `label_map` unless an ensemble member never saw one
+    of the classes.
+  - Every method is ranked on the task's primary metric. A classifier without
+    probabilities (`perceptron`) gets its `roc_auc` from its hard labels (which
+    equals its balanced accuracy), so it is never compared on accuracy against
+    another method's AUC.
 - Deep-tier graphs are **self-preprocessing**: NaN-fill, standardization, and the
   sequence reshape are baked into the graph, so you feed the same raw feature
   vector — no external scaling needed.
 - For imbalanced binary tasks, `metrics.json` may include a
   `decision_threshold` — apply it to the positive-class probability instead of
-  the default 0.5 to reproduce the reported balanced metrics.
+  the default 0.5 to reproduce the reported `*_tuned` metrics. The threshold is
+  chosen **and accepted on the validation split only** (it must beat the default
+  labels there by more than 0.01 balanced accuracy); the test numbers at that
+  threshold are then reported as they are, better or worse.
 
 The native fallback (for parity-gated models or quick Python use):
 

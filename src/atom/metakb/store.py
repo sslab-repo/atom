@@ -47,9 +47,16 @@ def _distance(a: dict[str, Any], b: dict[str, Any]) -> float:
 
 
 class MetaKB:
-    def __init__(self, root: str | Path | None = None):
+    """`root` is read AND appended to. `read_roots` are extra stores consulted
+    for warm-starts but never written — e.g. a shared lab KB next to a
+    per-job KB, so parallel jobs learn from history without contending on one
+    file."""
+
+    def __init__(self, root: str | Path | None = None,
+                 read_roots: list[str | Path] | None = None):
         self.root = Path(root) if root else default_root()
         self.path = self.root / "records.jsonl"
+        self.read_paths = [Path(r) / "records.jsonl" for r in (read_roots or [])]
 
     def append(self, summary: dict[str, Any], package_id: str,
                best_pipeline: dict[str, Any], val_score: float,
@@ -71,16 +78,20 @@ class MetaKB:
             fh.write(json.dumps(record) + "\n")
 
     def records(self) -> list[dict[str, Any]]:
-        if not self.path.exists():
-            return []
-        out = []
-        for line in self.path.read_text().splitlines():
-            try:
-                rec = json.loads(line)
-                if rec.get("version") == RECORD_VERSION:
+        out, seen = [], set()
+        for path in [self.path, *self.read_paths]:
+            if not path.exists():
+                continue
+            for line in path.read_text().splitlines():
+                if line in seen:  # same record merged into more than one store
+                    continue
+                seen.add(line)
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # tolerate a torn append
+                if isinstance(rec, dict) and rec.get("version") == RECORD_VERSION:
                     out.append(rec)
-            except json.JSONDecodeError:
-                continue  # tolerate a torn append
         return out
 
     def nearest(self, summary: dict[str, Any], k: int = 3,

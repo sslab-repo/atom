@@ -1,8 +1,8 @@
 """Ingest & Profiler: DatasetPackage -> Fingerprint (v1, tabular).
 
 The fingerprint is privacy-safe by construction (ADR-0005): summary
-statistics only, never raw values. Profiling is sample-bounded — it reads
-at most `sample_rows` from the train split.
+statistics only, never raw values. Profiling is sample-bounded — it samples
+at most `sample_rows` rows, spread across the whole train split.
 """
 
 from __future__ import annotations
@@ -264,7 +264,9 @@ def fingerprint(pkg: DatasetPackage, sample_rows: int = 50_000) -> Fingerprint:
         return fp
 
     try:
-        table = pkg.read_split("train", max_rows=sample_rows)
+        # spread over the whole split, not its head: an ordered file (sorted by
+        # class, date, source) would otherwise hide late classes/categories
+        table = pkg.sample_split("train", max_rows=sample_rows)
     except FileNotFoundError:
         fp.quality_flags.append("no-processed-train")
         return fp
@@ -291,7 +293,9 @@ def fingerprint(pkg: DatasetPackage, sample_rows: int = 50_000) -> Fingerprint:
             if vote == "comma":
                 comma_frac_lengths.add(len(str(v).strip().split(",")[1]))
             if len(distinct) <= 10_000:
-                distinct.add(str(v))
+                # stripped: the loader matches categories on stripped values
+                # ("39, Private" CSVs carry a leading space in every cell)
+                distinct.add(str(v).strip())
         # single-comma values are numeric either way; the fractions decide HOW
         # to read them — a non-3-digit fraction means the comma is the radix
         # point ("27,3"), all-3-digit means a thousands separator ("1,234").
@@ -343,7 +347,7 @@ def fingerprint(pkg: DatasetPackage, sample_rows: int = 50_000) -> Fingerprint:
                 if is_missing(v):
                     unlabeled += 1  # missing target is absent data, not a class
                     continue
-                key = str(v)
+                key = str(v).strip()
                 counts[key] = counts.get(key, 0) + 1
             if unlabeled:
                 fp.quality_flags.append(f"unlabeled-rows:{target}:{unlabeled}")

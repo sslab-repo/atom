@@ -19,6 +19,9 @@ MANIFEST=${MANIFEST:-scripts/slurm/datasets.tsv}
 RESULTS=${RESULTS:-$HOME/atom/runs}
 KBROOT=${KBROOT:-$HOME/atom/kb-array}
 export ATOM_HOME=${ATOM_HOME:-$HOME/atom/home}
+# Shared meta-KB (what merge_kb.sh builds): every task warm-starts from it but
+# never writes it — each task appends only to its own $KBROOT/task-N.
+SHARED_KB=${SHARED_KB:-$ATOM_HOME/metakb}
 # Put the launcher on PATH (installer layout). For a pip/venv install instead:
 #   source /path/to/.venv/bin/activate
 export PATH="$ATOM_ROOT/bin:$PATH"
@@ -57,7 +60,7 @@ tsk=();  [ -n "${task:-}"   ] && tsk=(--task "$task")
 echo "[$name] package=$package budget=${budget:-120}s cpus=${SLURM_CPUS_PER_TASK:-?} host=$(hostname)"
 atom run "$package" ${targ[@]+"${targ[@]}"} ${tsk[@]+"${tsk[@]}"} \
     --time-budget "${budget:-120}" --max-rows "${maxrows:-2000000}" \
-    --out "$outdir" --kb "$KBROOT/task-${task_id}" \
+    --out "$outdir" --kb "$KBROOT/task-${task_id}" --kb-shared "$SHARED_KB" \
     --seed 0 --yes
 
 touch "$outdir/.done"    # idempotency marker: safe to resubmit the array

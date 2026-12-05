@@ -26,11 +26,20 @@ from atom.contract import (
 from atom.registries import register
 
 try:  # pragma: no cover - depends on environment
+    import sys as _sys
+
     import numpy as np
     import torch
-    import torch.nn as nn
+    from torch import nn
 
     from atom.core.device import resolve_device
+
+    if _sys.platform == "darwin":
+        # macOS wheels of torch and scikit-learn each bundle their own libomp;
+        # with both runtimes multi-threaded in one process, torch's CPU kernels
+        # segfault. One intra-op thread for torch avoids the clash (training
+        # runs on MPS there anyway; sklearn keeps all its threads).
+        torch.set_num_threads(1)
 
     _TAB = frozenset({Modality.TABULAR})
     _FIDELITY = (0.1, 0.33, 1.0)
@@ -86,7 +95,10 @@ try:  # pragma: no cover - depends on environment
             return Declaration(
                 name=self.NAME, version="1.0", kind=ModuleKind.METHOD,
                 task_families=frozenset({TaskFamily.CLASSIFICATION}), modalities=_TAB,
-                category=self.CATEGORY, exportable=True)
+                category=self.CATEGORY, exportable=True,
+                # "sequence": joins the search only for raw-sequence packages
+                # (or when named with --methods) — not for plain tabular data.
+                tags=frozenset({"sequence"}))
 
         def hints(self) -> ResourceHints:
             return ResourceHints(cpu=1, gpu=0, fidelity_levels=_FIDELITY)

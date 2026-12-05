@@ -55,8 +55,13 @@ def greedy_ensemble(
     family = evaluator.spec.family
     classes = None
     if family is TaskFamily.CLASSIFICATION:
-        classes = sorted({str(c) for o in candidate_outputs for c in (o.get("classes") or [])}
-                         | {str(v) for v in y_val})
+        # The label list is what the MEMBERS can predict — never widened by
+        # validation labels: a class seen only in val would shift every later
+        # index of the exported label_map away from the graphs' proba columns.
+        classes = sorted({str(c) for o in candidate_outputs for c in (o.get("classes") or [])})
+        if not classes:  # members that declare no classes: fall back to labels seen
+            classes = sorted({str(v) for o in candidate_outputs for v in o["pred"]}
+                             | {str(v) for v in y_val})
         for o in candidate_outputs:
             o["_proba_global"] = _global_proba(o, classes)
 

@@ -45,7 +45,7 @@ class Evaluator:
             data["X"] = X
         return self.metric_module.run(RunContext(Operation.SCORE, data)).metrics
 
-    def metric_features(self, pipeline: "FittedPipeline | None", X):
+    def metric_features(self, pipeline: FittedPipeline | None, X):
         """Unsupervised metrics (silhouette) score in the model's feature
         space: raw X may hold NaNs that the pipeline's imputer owns."""
         if self.spec.family is TaskFamily.CLUSTERING and pipeline is not None:
@@ -53,13 +53,18 @@ class Evaluator:
         return X
 
     def oriented(self, metrics: dict[str, float]) -> float:
+        """Primary metric, oriented so higher is better. Strict: a candidate
+        that cannot be scored on the primary metric fails rather than being
+        ranked on a different one (accuracy vs roc_auc are not comparable)."""
         primary = self.spec.primary_metric
         value = metrics.get(primary)
-        if value is None:  # fall back to any available metric
-            primary, value = next(iter(metrics.items()))
+        if value is None:
+            raise ValueError(
+                f"primary metric '{primary}' is undefined for these predictions "
+                f"(available: {', '.join(sorted(metrics)) or 'none'})")
         return value if HIGHER_IS_BETTER.get(primary, True) else -value
 
-    def evaluate(self, pipeline: "FittedPipeline", started: float) -> EvalResult:
+    def evaluate(self, pipeline: FittedPipeline, started: float) -> EvalResult:
         outputs = pipeline.predict(self.val.X)
         metrics = self.score_predictions(self.val.y, outputs,
                                          X=self.metric_features(pipeline, self.val.X))
@@ -102,7 +107,8 @@ class Evaluator:
         for tr_idx, ho_idx in folds:
             sub = TabularMatrix(X=train.X[tr_idx],
                                 y=train.y[tr_idx] if train.y is not None else None,
-                                features=train.features)
+                                features=train.features,
+                                seq_shape=train.seq_shape)  # deep nets need (C, L)
             fitted = fit_pipeline(spec, modules, sub, fidelity, seed)
             outputs = fitted.predict(train.X[ho_idx])
             fold_metrics = self.score_predictions(

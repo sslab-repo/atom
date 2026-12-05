@@ -54,8 +54,11 @@ def _confirm_gate(task, fp, assume_yes: bool) -> bool:
         print("  note     : severe class imbalance (rare-class classification)")
     for n in task.notes:
         print(f"  note     : {n}")
-    if assume_yes or not sys.stdin.isatty():
+    if assume_yes:
         print("  proceeding (--yes)")
+        return True
+    if not sys.stdin.isatty():  # batch job / pipe: nobody to ask
+        print("  proceeding (stdin is not a terminal — pass --yes to make this explicit)")
         return True
     return input("proceed with this task? [y/N] ").strip().lower() in ("y", "yes")
 
@@ -79,11 +82,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         seed=args.seed,
         confirm=lambda task, fp: _confirm_gate(task, fp, args.yes),
         progress=lambda s: print(f"  {s}"),
+        kb_read_roots=args.kb_shared,
+        verify=not args.no_verify,
     )
+    from atom.registries.metrics.basic import metric_value
+
     print("=== result ===")
     print(f"  final    : {outcome.final_kind}   trials: {outcome.n_trials}"
           f"   elapsed: {outcome.elapsed_s:.0f}s")
-    print(f"  val      : {outcome.task.primary_metric}={abs(outcome.val_score):.4f}")
+    if outcome.val_score == outcome.val_score:  # NaN for descriptive (anomaly) runs
+        shown = metric_value(outcome.task.primary_metric, outcome.val_score)
+        print(f"  val      : {outcome.task.primary_metric}={shown:.4f}")
     print("  test     : " + "  ".join(f"{k}={v:.4f}" for k, v in outcome.test_metrics.items()))
     print(f"  artifacts: {outcome.run_dir}")
     return 0
@@ -187,7 +196,12 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
         print(f"no CSV files in {slug} ({path}) — pack manually", file=sys.stderr)
         return 1
     if args.file:
-        csvs = [c for c in csvs if os.path.basename(c) == args.file] or csvs
+        named = [c for c in csvs if os.path.basename(c) == args.file]
+        if not named:  # never silently pack a different file than the one asked for
+            print(f"--file {args.file!r} not found in {slug}; available: "
+                  + ", ".join(sorted(os.path.basename(c) for c in csvs)[:20]), file=sys.stderr)
+            return 1
+        csvs = named
     name = args.name or slug.replace("/", "-")
     root = _pack_csv_with_help(csvs[0], args.out, name=name, target=args.target,
                                split=getattr(args, "split", None),
@@ -229,8 +243,11 @@ def _pack_csv_with_help(csv_path, out, name, target, split=None, modality="tabul
         import csv as _csv
         import difflib
         import os
+        from pathlib import Path
 
-        with open(csv_path, newline="", encoding="utf-8", errors="replace") as fh:
+        from atom.data.packager import open_text_tolerant
+
+        with open_text_tolerant(Path(csv_path)) as fh:  # same decoding as pack (BOM, cp1252)
             header = [h.strip() for h in next(_csv.reader(fh), [])]  # pack strips too
         close = difflib.get_close_matches(target, header, n=1, cutoff=0.6)
         hint = f" — did you mean {close[0]!r}?" if close else ""
@@ -282,6 +299,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--max-rows", type=int, default=100_000)
     p_run.add_argument("--out", default="runs")
     p_run.add_argument("--kb", help="meta-KB root (default: $ATOM_HOME/metakb or ~/.atom/metakb)")
+    p_run.add_argument("--kb-shared", action="append", metavar="DIR",
+                       help="extra meta-KB to warm-start from, never written (repeatable) — "
+                            "e.g. the shared lab KB next to a per-job --kb")
+    p_run.add_argument("--no-verify", action="store_true",
+                       help="skip checking the processed splits against the manifest checksums")
     p_run.add_argument("--task", choices=["classification", "regression", "clustering",
                                           "anomaly-detection"],
                        help="override the inferred task family")
@@ -335,7 +357,13 @@ def main(argv: list[str] | None = None) -> int:
     p_pimg.set_defaults(func=_cmd_pack_images)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    from atom.errors import AtomError
+
+    try:
+        return args.func(args)
+    except AtomError as exc:  # a reason the user can act on: message, not traceback
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_pack_images(args: argparse.Namespace) -> int:

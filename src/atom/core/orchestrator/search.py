@@ -8,11 +8,16 @@ modules through the contract, so that swap is local to this file).
 
 from __future__ import annotations
 
+import math
 import random
+import signal
+import threading
 import time
 import traceback
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from atom.contract import Modality, Module, ModuleKind
 from atom.core.dataset import TabularMatrix
@@ -20,12 +25,45 @@ from atom.core.evaluation import Evaluator
 from atom.core.orchestrator.budget import Budget
 from atom.core.orchestrator.pipeline import PipelineSpec, sample_config
 from atom.core.task_inference import TaskSpec
+from atom.errors import AtomError
 from atom.registries import find
+from atom.registries.metrics.basic import metric_value
 
 PREPROCESSING_CHAIN = ("impute-simple", "scale")
 DEFAULT_BATCH = 9
 REDUCTION = 3
 MAX_ALL_ERROR_BATCHES = 3  # consecutive batches where every trial fails -> stop
+MIN_TRIAL_CAP_S = 2.0  # never cap a trial tighter than this
+
+
+class TrialTimeout(Exception):
+    """A trial ran past the run budget and was interrupted."""
+
+
+@contextmanager
+def _deadline(seconds: float | None):
+    """Interrupt the body after `seconds` (SIGALRM). Best-effort enforcement
+    of the wall-clock budget: Python delivers the signal between bytecodes, so
+    it stops fits that iterate in Python (boosting rounds, epochs, joblib
+    waits) but not one long native call. Admission control (`_affordable`) is
+    the first line of defence; this is the backstop. No-op off the main
+    thread or where SIGALRM is unavailable (Windows)."""
+    usable = (seconds is not None and hasattr(signal, "setitimer")
+              and threading.current_thread() is threading.main_thread())
+    if not usable:
+        yield
+        return
+
+    def _raise(signum, frame):
+        raise TrialTimeout(f"trial interrupted: exceeded the run budget ({seconds:.0f}s left)")
+
+    previous = signal.signal(signal.SIGALRM, _raise)
+    signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.05))
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _compact_config(config: dict[str, Any]) -> str:
@@ -67,6 +105,7 @@ class Orchestrator:
         warm_specs: list[PipelineSpec] | None = None,
         include_experimental: bool = False,
         only_methods: set[str] | None = None,
+        on_trial: Callable[[Trial], None] | None = None,
     ):
         self.task = task
         self.train = train
@@ -74,6 +113,9 @@ class Orchestrator:
         self.budget = budget
         self.rng = random.Random(seed)
         self.batch_size = batch_size
+        self.on_trial = on_trial  # called once per finished trial (live provenance)
+        self._queue: list[str] = []  # round-robin method cursor (see _next_methods)
+        self._first_cycle = True
         self.archive: list[Trial] = []
         self._next_id = 0
         self._cost: dict[tuple[str, float], tuple[float, int]] = {}  # (method,fid)->(mean,n)
@@ -88,10 +130,15 @@ class Orchestrator:
         if only_methods is not None:  # --methods filter: restrict the search
             unknown = only_methods - set(self.methods)
             if unknown:
-                raise SystemExit(
+                raise AtomError(
                     f"--methods: unknown {sorted(unknown)} for {task.family.value}; "
                     f"available: {', '.join(sorted(self.methods))}")
             self.methods = {n: m for n, m in self.methods.items() if n in only_methods}
+        elif train.seq_shape is None:
+            # Sequence models (conv1d/lstm) only make sense on raw-sequence
+            # packages; on plain tabular data they join only when named.
+            self.methods = {n: m for n, m in self.methods.items()
+                            if "sequence" not in m.declares().tags}
         if not self.methods:
             raise RuntimeError(f"no method modules for {task.family.value}/{task.modality.value}")
         self.preprocessors: dict[str, Module] = {
@@ -126,6 +173,31 @@ class Orchestrator:
         levels = self.methods[method_name].hints().fidelity_levels
         return tuple(levels) or (1.0,)
 
+    def _next_methods(self, k: int) -> list[str]:
+        """Next `k` methods, round-robin across batches so every method gets a
+        turn before any gets a second one. The first pass keeps registration
+        order (the staple methods lead a short run); later passes shuffle."""
+        out: list[str] = []
+        while len(out) < k:
+            if not self._queue:
+                self._queue = list(self.methods)
+                if not self._first_cycle:
+                    self.rng.shuffle(self._queue)
+                self._first_cycle = False
+                self._queue.reverse()  # pop() from the end = front of the order
+            out.append(self._queue.pop())
+        return out
+
+    def _trial_cap(self, fidelity: float) -> float | None:
+        """Seconds a trial may run before it is interrupted, or None for no
+        cap. Uncapped until the run has a usable result, and for the one
+        full-fidelity fit finalize will reuse — a run must end with a model."""
+        if not any(t.status == "ok" for t in self.archive):
+            return None
+        if fidelity >= 1.0 and not self._fitted_full:
+            return None
+        return max(self.budget.wall_clock_s - self.budget.elapsed, MIN_TRIAL_CAP_S)
+
     # -- trial execution ----------------------------------------------------
 
     def _run_trial(self, spec: PipelineSpec, fidelity: float) -> Trial:
@@ -133,8 +205,9 @@ class Orchestrator:
         self._next_id += 1
         started = time.monotonic()
         try:
-            result, fitted = self.evaluator.evaluate_spec(
-                spec, self.modules, self.train, fidelity, trial.seed)
+            with _deadline(self._trial_cap(fidelity)):
+                result, fitted = self.evaluator.evaluate_spec(
+                    spec, self.modules, self.train, fidelity, trial.seed)
             trial.score, trial.metrics, trial.cost_s = result.score, result.metrics, result.cost_s
             key = (spec.method["name"], fidelity)
             mean, n = self._cost.get(key, (0.0, 0))
@@ -150,25 +223,22 @@ class Orchestrator:
             trial.cost_s = time.monotonic() - started
         self.archive.append(trial)
         self.budget.trials_done += 1
+        if self.on_trial is not None:
+            self.on_trial(trial)
         return trial
 
     # -- main loop -----------------------------------------------------------
 
     def run(self, progress: Callable[[str], None] = lambda s: None) -> list[Trial]:
-        method_names = list(self.methods)
-        rung_fidelities = self._fidelity_ladder(method_names[0])
+        rung_fidelities = self._fidelity_ladder(next(iter(self.methods)))
         all_error_batches = 0
         while not self.budget.search_exhausted():
-            specs = [
-                self._sample_spec(method_names[i % len(method_names)])
-                for i in range(self.batch_size)
-            ]
+            specs = [self._sample_spec(name) for name in self._next_methods(self.batch_size)]
             if self._warm:  # warm-starts lead the first batch(es)
                 known = {m for m in self.methods}
                 usable = [s for s in self._warm if s.method["name"] in known]
                 specs = (usable + specs)[: max(self.batch_size, len(usable))]
                 self._warm = []
-            self.rng.shuffle(method_names)
             survivors = specs
             batch_admitted = 0
             batch_ok = 0
@@ -190,7 +260,8 @@ class Orchestrator:
                 best_desc = ""
                 if ok:  # name the winning algorithm + its params for this rung
                     b = ok[0]
-                    best_desc = (f", best {self.task.primary_metric}={abs(b.score):.4f}"
+                    shown = metric_value(self.task.primary_metric, b.score)
+                    best_desc = (f", best {self.task.primary_metric}={shown:.4f}"
                                  f" {b.spec.method['name']}"
                                  f"({_compact_config(b.spec.method['config'])})")
                 progress(
@@ -244,9 +315,10 @@ class Orchestrator:
                 best = max((t for t in ok if t.fidelity == max_fid), key=lambda t: t.score)
                 rows.append({
                     "method": name, "status": "scored",
-                    # scores are stored oriented (higher=better); abs() recovers
-                    # the human metric value (loss metrics are stored negated).
-                    "best_score": abs(best.score), "best_fidelity": max_fid,
+                    # scores are stored oriented (higher=better); best_score is
+                    # the metric's own value, score_oriented what ranking uses.
+                    "best_score": metric_value(self.task.primary_metric, best.score),
+                    "score_oriented": best.score, "best_fidelity": max_fid,
                     # full metric dict + winning config so a caller can compare
                     # methods on f1/accuracy/etc. and see how to reproduce each.
                     "metrics": {k: round(v, 4) for k, v in best.metrics.items()},
@@ -274,7 +346,8 @@ class Orchestrator:
                     "trials": 0, "ok": 0, "errors": 0,
                     "reason": "not reached within the time/trial budget",
                 })
-        rows.sort(key=lambda r: (order[r["status"]], -(r["best_score"] or 0.0)))
+        # best first by ORIENTED score (so the lowest rmse leads, not the highest)
+        rows.sort(key=lambda r: (order[r["status"]], -r.get("score_oriented", 0.0)))
         return rows
 
     def error_summary(self) -> tuple[str, int, int]:
@@ -296,26 +369,31 @@ class Orchestrator:
         if fidelity >= 1.0 and not self._fitted_full:
             return True  # always invest in one full-fidelity fit: finalize reuses it
         remaining = self.budget.search_deadline_s - self.budget.elapsed
-        est = self._cost.get((method_name, fidelity))
-        if est is None:
-            lower = [(f, m) for (n, f), (m, _) in self._cost.items()
-                     if n == method_name and f < fidelity]
-            if not lower:
-                return True
-            f, m = max(lower)
-            est = (m * (fidelity / f), 1)
-        return est[0] <= remaining
+        est = self.trial_cost_estimate(method_name, fidelity)
+        return est is None or est <= remaining
 
     def trial_cost_estimate(self, method_name: str, fidelity: float) -> float | None:
+        """Mean observed cost at this fidelity, else extrapolated from lower
+        rungs as cost ~ fidelity ** e. `e` is the larger of the method's
+        declared exponent and the one observed between its two highest known
+        rungs (clamped to [1, 3]) — a linear guess under-prices kernel methods
+        several-fold and lets one trial eat the budget."""
         est = self._cost.get((method_name, fidelity))
         if est:
             return est[0]
-        lower = [(f, m) for (n, f), (m, _) in self._cost.items()
-                 if n == method_name and f < fidelity]
-        if lower:
-            f, m = max(lower)
-            return m * (fidelity / f)
-        return None
+        lower = sorted((f, m) for (n, f), (m, _) in self._cost.items()
+                       if n == method_name and f < fidelity)
+        if not lower:
+            return None
+        module = self.methods.get(method_name)
+        exponent = module.hints().cost_exponent if module is not None else 1.0
+        if len(lower) >= 2:
+            (f0, m0), (f1, m1) = lower[-2], lower[-1]
+            if m0 > 0 and m1 > 0:
+                exponent = max(exponent, math.log(m1 / m0) / math.log(f1 / f0))
+        exponent = min(max(exponent, 1.0), 3.0)
+        f, m = lower[-1]
+        return m * (fidelity / f) ** exponent
 
     def get_fitted(self, spec_key: str):
         entry = self._fitted_full.get(spec_key)

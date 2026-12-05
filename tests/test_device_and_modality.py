@@ -24,8 +24,8 @@ def test_device_torch_free_and_cpu_safe(monkeypatch):
 def test_deep_tier_absent_without_torch():
     # the CPU tier must stand alone: no torch => no torch-only method modules,
     # and the smoke gate still passes.
-    from atom.registries.builtins import load_builtins
     from atom.registries import all_modules
+    from atom.registries.builtins import load_builtins
     load_builtins()
     names = {m.declares().name for m in all_modules()}
     if not device.torch_available():
@@ -62,6 +62,7 @@ def test_timeseries_feature_extraction(tmp_path):
     per-sequence summary features, one row per group, split per-sequence."""
     import csv as _csv
     import random
+
     from atom.data import DatasetPackage, pack_timeseries_csv
 
     rng = random.Random(0)
@@ -101,6 +102,7 @@ def test_timeseries_raw_layout(tmp_path):
     """--ts-layout raw packs padded sequences (channel-major) + records shape."""
     import csv as _csv
     import random
+
     from atom.data import DatasetPackage, pack_timeseries_csv
     rng = random.Random(0)
     csvp = tmp_path / "ts.csv"
@@ -130,6 +132,7 @@ def test_conv1d_lstm_train_predict_when_torch():
         import pytest as _pytest
         _pytest.skip("torch not installed (CPU-only machine)")
     import numpy as np
+
     from atom.contract import Modality, ModuleKind, Operation, RunContext, TaskFamily
     from atom.registries import find
     from atom.registries.builtins import load_builtins
@@ -162,6 +165,7 @@ def test_deep_tier_exports_onnx_and_is_deployable(tmp_path):
     from pathlib import Path
 
     import numpy as np
+
     from atom.core.run import run_package
     from atom.data import pack_timeseries_csv
 

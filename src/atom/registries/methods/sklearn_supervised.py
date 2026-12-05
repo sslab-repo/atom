@@ -2,11 +2,14 @@
 register themselves only when importable).
 
 Contract mapping: FIT trains (data={"X","y"}, config, fidelity already applied
-upstream) -> artifacts{"model"}; SCORE predicts (data={"X"}) ->
-outputs{"pred", "proba"?, "classes"?}.
+upstream) -> artifacts{"model", "classes"?}; SCORE predicts (data={"X"}) ->
+outputs{"pred", "proba"?, "classes"?}. Classifiers always report "classes"
+(the label order of their proba columns); "proba" only when they have one.
 """
 
 from __future__ import annotations
+
+import numpy as np
 
 from atom.contract import (
     Declaration,
@@ -32,6 +35,12 @@ class _Supervised(Module):
     FAMILY: TaskFamily
     NAME: str
     CATEGORY: str
+    #: Libraries that demand integer labels 0..K-1 (xgboost): ATOM encodes the
+    #: string labels at FIT, keeps the class list as an artifact, and decodes
+    #: at SCORE — so every classifier speaks the same string labels.
+    ENCODE_LABELS = False
+    #: cost ~ fidelity ** COST_EXPONENT (see ResourceHints.cost_exponent)
+    COST_EXPONENT = 1.0
 
     def declares(self) -> Declaration:
         return Declaration(
@@ -41,7 +50,8 @@ class _Supervised(Module):
         )
 
     def hints(self) -> ResourceHints:
-        return ResourceHints(cpu=1, fidelity_levels=_FIDELITY)
+        return ResourceHints(cpu=1, fidelity_levels=_FIDELITY,
+                             cost_exponent=self.COST_EXPONENT)
 
     def _build(self, config, seed):
         raise NotImplementedError
@@ -50,6 +60,11 @@ class _Supervised(Module):
         if ctx.operation is Operation.FIT:
             model = self._build(ctx.config, seed=int(ctx.config.get("_seed", 0)))
             fit_kwargs = {}
+            y = ctx.data["y"]
+            artifacts = {}
+            if self.ENCODE_LABELS and self.FAMILY is TaskFamily.CLASSIFICATION:
+                classes, y = np.unique(np.asarray(y).astype(str), return_inverse=True)
+                artifacts["classes"] = [str(c) for c in classes]
             # Class balancing is a per-classifier search dimension: sample_weight
             # works uniformly across every sklearn classifier (incl. HistGB,
             # which has no class_weight ctor arg), and only reweights training —
@@ -60,15 +75,22 @@ class _Supervised(Module):
                     and ctx.config.get("class_balance") == "balanced"):
                 from sklearn.utils.class_weight import compute_sample_weight
 
-                fit_kwargs["sample_weight"] = compute_sample_weight("balanced", ctx.data["y"])
-            model.fit(ctx.data["X"], ctx.data["y"], **fit_kwargs)
-            return RunResult(artifacts={"model": model})
+                fit_kwargs["sample_weight"] = compute_sample_weight("balanced", y)
+            model.fit(ctx.data["X"], y, **fit_kwargs)
+            return RunResult(artifacts={"model": model, **artifacts})
         if ctx.operation is Operation.SCORE:
             model = ctx.artifacts["model"]
             out = {"pred": model.predict(ctx.data["X"])}
-            if hasattr(model, "predict_proba"):
-                out["proba"] = model.predict_proba(ctx.data["X"])
-                out["classes"] = list(model.classes_)
+            if self.FAMILY is TaskFamily.CLASSIFICATION:
+                encoded = ctx.artifacts.get("classes")
+                if encoded is not None:  # decode 0..K-1 back to the string labels
+                    out["pred"] = np.asarray(encoded, dtype=object)[
+                        np.asarray(out["pred"]).astype(int)]
+                classes = encoded if encoded is not None else getattr(model, "classes_", None)
+                if classes is not None:
+                    out["classes"] = list(classes)
+                if hasattr(model, "predict_proba"):
+                    out["proba"] = model.predict_proba(ctx.data["X"])
             return RunResult(outputs=out)
         raise UnsupportedOperation(ctx.operation)
 
@@ -203,6 +225,7 @@ class KNNClassifierM(_Supervised):
 @register
 class SVMClassifierM(_Supervised):
     FAMILY, NAME, CATEGORY = TaskFamily.CLASSIFICATION, "support-vector-machine", "kernel"
+    COST_EXPONENT = 2.0  # kernel SVM training is ~quadratic in rows
 
     def space(self) -> SearchSpace:
         return SearchSpace((
@@ -418,6 +441,7 @@ try:  # pragma: no cover - depends on environment
     @register
     class XGBoostM(_Supervised):
         FAMILY, NAME, CATEGORY = TaskFamily.CLASSIFICATION, "xgboost", "ensemble-boosting"
+        ENCODE_LABELS = True  # XGBClassifier rejects string labels
 
         def space(self) -> SearchSpace:
             return SearchSpace((

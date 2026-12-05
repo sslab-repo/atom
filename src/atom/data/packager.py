@@ -8,6 +8,7 @@ Split rule matches the reference package: seeded sha256 hash, 80/10/10.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
 import json
@@ -16,6 +17,10 @@ from pathlib import Path
 
 SPLIT_RATIOS = {"train": 0.8, "val": 0.1, "test": 0.1}  # default
 SPLIT_SEED = 42
+# Encoding probe: files below PROBE_WHOLE_BELOW are decoded in full, larger
+# ones on their first PROBE_BYTES.
+PROBE_WHOLE_BELOW = 64 << 20
+PROBE_BYTES = 8 << 20
 
 
 def resolve_split(spec: str | None, n_rows: int) -> tuple[dict[str, float], str]:
@@ -70,12 +75,19 @@ def _sha256_file(path: Path) -> str:
 
 def open_text_tolerant(path: Path):
     """Open a text file as UTF-8, falling back to cp1252 (BUG-1: real-world
-    CSVs like uciml/sms-spam are Latin-1/cp1252; never crash on encoding)."""
-    raw = path.read_bytes()
-    probe = raw if len(raw) < (64 << 20) else raw[: (8 << 20) - 4]
+    CSVs like uciml/sms-spam are Latin-1/cp1252; never crash on encoding).
+
+    UTF-8 is read as 'utf-8-sig' so an Excel byte-order mark never ends up in
+    the first column name. Files >= 64 MB are probed on their first 8 MB with
+    an INCREMENTAL decoder: a probe that ends mid-character is still valid
+    UTF-8 (a plain decode() of the cut would misread it as cp1252)."""
+    path = Path(path)
+    whole = path.stat().st_size < PROBE_WHOLE_BELOW
+    with path.open("rb") as fh:
+        probe = fh.read() if whole else fh.read(PROBE_BYTES)
     try:
-        probe.decode("utf-8")
-        enc = "utf-8"
+        codecs.getincrementaldecoder("utf-8")().decode(probe, final=whole)
+        enc = "utf-8-sig"
     except UnicodeDecodeError:
         enc = "cp1252"
     return path.open("r", encoding=enc, errors="replace", newline="")
@@ -94,25 +106,39 @@ def _dedupe(names: list[str]) -> list[str]:
     return out
 
 
-def _infer_arrow_type(values: list[str]):
-    """int64 -> float64 -> string, from non-missing sampled values."""
+_INT64_MAX = 2**63 - 1
+
+
+def _infer_arrow_type(values):
+    """int64 -> float64 -> string over EVERY non-missing value of the column.
+
+    The stored type must hold all of the column: typing from a sample (the
+    first 1000 train rows) silently nulled any later value that did not fit —
+    decimals in a column that started with integers, for example. A column
+    with even one non-numeric cell is stored as string (lossless); the
+    profiler then decides whether it is numeric-with-dirt or categorical."""
     import pyarrow as pa
 
-    non_missing = [v for v in values if v.strip() not in ("", "NaN", "NA", "null")]
-    if not non_missing:
+    kind, seen = "int", False
+    for v in values:
+        s = v.strip()
+        if s in ("", "NaN", "NA", "null"):
+            continue
+        seen = True
+        if kind == "int":
+            try:
+                if abs(int(s)) <= _INT64_MAX:
+                    continue
+            except ValueError:
+                pass
+            kind = "float"
+        try:
+            float(s)
+        except ValueError:
+            return pa.string()
+    if not seen:
         return pa.string()
-    try:
-        for v in non_missing:
-            int(v)
-        return pa.int64()
-    except ValueError:
-        pass
-    try:
-        for v in non_missing:
-            float(v)
-        return pa.float64()
-    except ValueError:
-        return pa.string()
+    return pa.int64() if kind == "int" else pa.float64()
 
 
 TABULAR_MODALITIES = ("tabular", "text", "timeseries")
@@ -174,14 +200,14 @@ def pack_csv(
                 bucket[col].append(record[i] if i < len(record) else "")
             bucket[id_column].append(sid)
             if target is not None:
-                v = record[tgt_idx] if tgt_idx < len(record) else ""
+                v = (record[tgt_idx] if tgt_idx < len(record) else "").strip()
                 label_counts[v] = label_counts.get(v, 0) + 1
 
-    # typed schema from a sample of train values (ADR-0003: processed is typed)
+    # typed schema from ALL values of each column (ADR-0003: processed is typed)
     types = {}
     for col in columns:
-        sample = buckets["train"][col][:1000] or buckets["val"][col][:1000]
-        types[col] = _infer_arrow_type(sample) if col != target else pa.string()
+        types[col] = (pa.string() if col == target else _infer_arrow_type(
+            v for bucket in buckets.values() for v in bucket[col]))
     types[id_column] = pa.string()
 
     def _array(col: str, values: list[str]):
@@ -199,11 +225,11 @@ def pack_csv(
 
     schema = pa.schema([(c, types[c]) for c in all_columns])
     checksums = {}
-    for split, data in buckets.items():
+    for split_name, data in buckets.items():  # (not `split`: that is the ratio argument)
         table = pa.table({c: _array(c, data[c]) for c in all_columns}, schema=schema)
-        dest = root / "processed" / f"{split}.parquet"
+        dest = root / "processed" / f"{split_name}.parquet"
         pq.write_table(table, dest, compression="snappy")
-        checksums[f"processed/{split}.parquet"] = _sha256_file(dest)
+        checksums[f"processed/{split_name}.parquet"] = _sha256_file(dest)
     checksums[f"raw/{csv_path.name}"] = _sha256_file(raw_dest)
 
     split_doc = {
@@ -341,7 +367,7 @@ def pack_timeseries_csv(
     if not numeric_feats:
         raise ValueError("no numeric feature columns for the time series")
 
-    groups: "OrderedDict[str, list]" = OrderedDict()
+    groups: OrderedDict[str, list] = OrderedDict()
     for r in rows:
         groups.setdefault(r[idx[group_col]] if idx[group_col] < len(r) else "", []).append(r)
 

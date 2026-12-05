@@ -143,12 +143,15 @@ class SearchSpace:
 class ResourceHints:
     """`fidelity_levels` ordered cheap → expensive drives multi-fidelity
     search; for foundation modules the adaptation ladder is the natural
-    fidelity axis."""
+    fidelity axis. `cost_exponent` says how trial cost grows with fidelity
+    (cost ~ fidelity ** exponent): 1.0 = linear, kernel methods ~2. The
+    orchestrator uses it to refuse trials that cannot finish in the budget."""
 
     cpu: int = 1
     gpu: int = 0
     memory_gb: float | None = None
     fidelity_levels: tuple[float, ...] = (1.0,)
+    cost_exponent: float = 1.0
 
 
 @dataclass

@@ -41,7 +41,7 @@ def _onnx_bool_shim() -> None:
     """skl2onnx 1.20 emits Python/numpy bools inside int-list node attributes
     (tree ensembles); onnx.helper with numpy>=2 rejects them. Coerce to int
     at attribute creation. Remove when skl2onnx ships a fix upstream."""
-    import onnx.helper as helper
+    from onnx import helper
 
     if getattr(helper, "_atom_bool_shim", False):
         return
@@ -60,7 +60,7 @@ def _onnx_bool_shim() -> None:
     helper._atom_bool_shim = True
 
 
-def _sklearn_pipeline(fitted) -> "object":
+def _sklearn_pipeline(fitted) -> object:
     """Rebuild a fitted sklearn Pipeline from a FittedPipeline (fused graph)."""
     from sklearn.pipeline import Pipeline
 
@@ -73,20 +73,124 @@ def _sklearn_pipeline(fitted) -> "object":
     return Pipeline(steps)
 
 
+_boosted_registered = False
+
+
+def _register_boosted_converters() -> None:
+    """Teach skl2onnx about XGBClassifier / LGBMClassifier (converters ship in
+    onnxmltools, the `[boosted]` extra). Without this a pipeline ending in one
+    of them cannot convert and the model is never deployable. Idempotent; a
+    missing library just leaves that model native-only."""
+    global _boosted_registered
+    if _boosted_registered:
+        return
+    _boosted_registered = True
+    try:
+        from skl2onnx import update_registered_converter
+        from skl2onnx.common.shape_calculator import (
+            calculate_linear_classifier_output_shapes as shapes,
+        )
+    except ImportError:
+        return
+    options = {"nocl": [True, False], "zipmap": [True, False, "columns"]}
+    try:
+        from onnxmltools.convert.xgboost.operator_converters.XGBoost import convert_xgboost
+        from xgboost import XGBClassifier
+
+        update_registered_converter(XGBClassifier, "XGBoostXGBClassifier", shapes,
+                                    convert_xgboost, options=options)
+    except ImportError:
+        pass
+    try:
+        from lightgbm import LGBMClassifier
+        from onnxmltools.convert.lightgbm.operator_converters.LightGbm import convert_lightgbm
+
+        update_registered_converter(LGBMClassifier, "LightGbmLGBMClassifier", shapes,
+                                    convert_lightgbm, options=options)
+    except ImportError:
+        pass
+
+
+def _member_classes(candidate) -> list[str] | None:
+    """Label order of one member's probability columns (None: not a classifier)."""
+    artifacts = getattr(candidate, "method_artifacts", {}) or {}
+    classes = artifacts.get("classes")
+    if classes is None:
+        classes = getattr(artifacts.get("model"), "classes_", None)
+    return None if classes is None else [str(c) for c in classes]
+
+
+def _decode_int_labels(onnx_bytes: bytes, classes: list[str]) -> tuple[bytes, bool]:
+    """A model trained on encoded labels 0..K-1 (xgboost) emits integer labels;
+    append Gather(classes, label) so the graph outputs the real string labels,
+    like every other ATOM classifier graph."""
+    import onnx
+    from onnx import TensorProto, helper
+
+    model = onnx.load_from_string(onnx_bytes)
+    graph = model.graph
+    label = graph.output[0]
+    if label.type.tensor_type.elem_type != TensorProto.INT64:
+        return onnx_bytes, False
+    raw = label.name + "_atomint"
+    for node in graph.node:
+        node.output[:] = [raw if o == label.name else o for o in node.output]
+    graph.initializer.append(
+        helper.make_tensor("atom_label_classes", TensorProto.STRING, [len(classes)],
+                           [c.encode() for c in classes]))
+    graph.node.append(helper.make_node("Gather", ["atom_label_classes", raw], [label.name],
+                                       name="atom_decode_label"))
+    label.type.tensor_type.elem_type = TensorProto.STRING
+    return model.SerializeToString(), True
+
+
 def _convert(pipeline, n_features: int) -> bytes:
     from skl2onnx import to_onnx
     from skl2onnx.common.data_types import FloatTensorType
+    from sklearn.base import is_classifier
 
     _onnx_bool_shim()
+    _register_boosted_converters()
 
+    model = pipeline.steps[-1][1]
+    # zipmap is a CLASSIFIER converter option; a clusterer with predict_proba
+    # (GaussianMixture) rejects it and would fail to convert at all.
+    wants_zipmap = is_classifier(model) and hasattr(model, "predict_proba")
     onx = to_onnx(
         pipeline,
         initial_types=[("X", FloatTensorType([None, n_features]))],
-        options={id(pipeline.steps[-1][1]): {"zipmap": False}}
-        if hasattr(pipeline.steps[-1][1], "predict_proba") else None,
+        options={id(model): {"zipmap": False}} if wants_zipmap else None,
         target_opset=TARGET_OPSET,
     )
     return onx.SerializeToString()
+
+
+def _flatten_label(onnx_bytes: bytes, X32: np.ndarray) -> tuple[bytes, bool]:
+    """Some skl2onnx converters emit the per-row label as a 2-D tensor — (1, n)
+    for QDA, (n, 1) for IsolationForest. Compared with the native (n,) labels
+    that either raises or silently BROADCASTS into an n x n agreement matrix
+    (a 5%-contamination detector then measures ~0.90 agreement and is wrongly
+    marked non-deployable). Append Reshape([-1]) so every graph's label output
+    is a flat (n,) vector."""
+    import onnx
+    import onnxruntime as ort
+    from onnx import TensorProto, helper
+
+    sess = ort.InferenceSession(onnx_bytes, providers=["CPUExecutionProvider"])
+    label_value = np.asarray(sess.run(None, {"X": X32})[0])
+    if label_value.ndim == 1 or label_value.size != len(X32):
+        return onnx_bytes, False
+    model = onnx.load_from_string(onnx_bytes)
+    graph = model.graph
+    label = graph.output[0]
+    raw = label.name + "_atomnd"
+    for node in graph.node:
+        node.output[:] = [raw if o == label.name else o for o in node.output]
+    graph.initializer.append(helper.make_tensor("atom_flat_shape", TensorProto.INT64, [1], [-1]))
+    graph.node.append(helper.make_node("Reshape", [raw, "atom_flat_shape"], [label.name],
+                                       name="atom_flatten_label"))
+    label.type.CopyFrom(helper.make_tensor_type_proto(label.type.tensor_type.elem_type, [None]))
+    return model.SerializeToString(), True
 
 
 def _fix_binary_tree_proba(onnx_bytes: bytes, X32: np.ndarray, classes) -> tuple[bytes, bool]:
@@ -193,7 +297,8 @@ def _fix_histgb_thresholds(onnx_bytes: bytes, sk_model) -> tuple[bytes, bool]:
 
 
 def _parity(onnx_bytes: bytes, pipeline, X: np.ndarray, is_classifier: bool,
-            agreement_min: float | None = None, sample_y=None) -> dict[str, Any]:
+            agreement_min: float | None = None, sample_y=None,
+            label_classes: list[str] | None = None) -> dict[str, Any]:
     import onnxruntime as ort
 
     sess = ort.InferenceSession(onnx_bytes, providers=["CPUExecutionProvider"])
@@ -203,8 +308,11 @@ def _parity(onnx_bytes: bytes, pipeline, X: np.ndarray, is_classifier: bool,
     X64 = X32.astype(np.float64)
     outs = sess.run(None, {"X": X32})
     if is_classifier:
-        native_pred = pipeline.predict(X64).astype(str)
-        onnx_pred = np.asarray(outs[0]).astype(str)
+        native_pred = pipeline.predict(X64)
+        if label_classes is not None:  # label-encoded model: decode 0..K-1
+            native_pred = np.asarray(label_classes, dtype=object)[native_pred.astype(int)]
+        native_pred = native_pred.astype(str).ravel()
+        onnx_pred = np.asarray(outs[0]).astype(str).ravel()  # never broadcast
         agreement = float(np.mean(native_pred == onnx_pred))
         report = {"label_agreement": agreement}
         min_agreement = LABEL_AGREEMENT_MIN if agreement_min is None else agreement_min
@@ -253,7 +361,7 @@ def _torch_net(candidate):
     if net is None:
         return None
     try:
-        import torch.nn as nn
+        from torch import nn
     except ImportError:
         return None
     return net if isinstance(net, nn.Module) else None
@@ -356,20 +464,32 @@ def export_amp(
                     deployable = False
                 (model_dir / name).write_bytes(onnx_bytes)
                 graphs.append({"file": f"model/{name}", "member": idx,
+                               "classes": _member_classes(candidates[idx]),
                                "sha256": "sha256:" + hashlib.sha256(onnx_bytes).hexdigest()})
                 continue
             pipeline = _sklearn_pipeline(candidates[idx])
             onnx_bytes = _convert(pipeline, len(features))
             onnx_bytes, thr_fixed = _fix_histgb_thresholds(onnx_bytes, pipeline.steps[-1][1])
-            model_classes = getattr(pipeline.steps[-1][1], "classes_", None)
-            fixed = False
+            # label-encoded models (xgboost) carry the real labels as an artifact
+            encoded = candidates[idx].method_artifacts.get("classes")
+            model_classes = (encoded if encoded is not None
+                             else getattr(pipeline.steps[-1][1], "classes_", None))
+            fixed = decoded = False
             if is_classifier and model_classes is not None and len(model_classes) == 2:
                 onnx_bytes, fixed = _fix_binary_tree_proba(
                     onnx_bytes, sample_X.astype(np.float32), model_classes)
+            if is_classifier and encoded is not None and not fixed:
+                onnx_bytes, decoded = _decode_int_labels(onnx_bytes, list(encoded))
+            flattened = False
+            if is_classifier:  # labels (class / cluster / +-1 flag) must be (n,)
+                onnx_bytes, flattened = _flatten_label(onnx_bytes, sample_X.astype(np.float32))
             parity = _parity(onnx_bytes, pipeline, sample_X, is_classifier,
-                             agreement_min=agreement_min, sample_y=sample_y)
+                             agreement_min=agreement_min, sample_y=sample_y,
+                             label_classes=list(encoded) if encoded is not None else None)
             repairs = (["binary-tree-proba"] if fixed else []) + (
-                ["histgb-threshold-rounding"] if thr_fixed else [])
+                ["histgb-threshold-rounding"] if thr_fixed else []) + (
+                ["int-label-decode"] if decoded else []) + (
+                ["label-flatten"] if flattened else [])
             if repairs:
                 parity["graph_repair"] = ",".join(repairs)
             parities.append({"graph": name, **parity})
@@ -378,6 +498,9 @@ def export_amp(
             (model_dir / name).write_bytes(onnx_bytes)
             graphs.append({
                 "file": f"model/{name}", "member": idx,
+                # label order of THIS graph's probability columns; equals
+                # signature.label_map unless a member never saw some class
+                "classes": _member_classes(candidates[idx]) if is_classifier else None,
                 "sha256": "sha256:" + hashlib.sha256(onnx_bytes).hexdigest(),
             })
         except Exception as exc:  # rule 6-7: non-exportable -> native only

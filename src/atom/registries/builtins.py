@@ -2,7 +2,10 @@
 
 
 def load_builtins() -> None:
+    from atom.registries.methods import (  # noqa: F401
+        sklearn_supervised,
+        sklearn_unsupervised,
+        torch_deep,
+    )
     from atom.registries.metrics import basic  # noqa: F401
-    from atom.registries.methods import sklearn_supervised, sklearn_unsupervised  # noqa: F401
-    from atom.registries.methods import torch_deep  # noqa: F401  (registers only if torch present)
     from atom.registries.preprocessing import simple  # noqa: F401

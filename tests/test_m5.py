@@ -4,8 +4,15 @@ import csv
 import random
 
 from atom.contract import (
-    Declaration, Modality, Module, ModuleKind, RunContext, RunResult,
-    SearchSpace, TaskFamily, UnsupportedOperation,
+    Declaration,
+    Modality,
+    Module,
+    ModuleKind,
+    RunContext,
+    RunResult,
+    SearchSpace,
+    TaskFamily,
+    UnsupportedOperation,
 )
 from atom.core.run import run_package
 from atom.data import pack_csv
@@ -70,9 +77,12 @@ def _unlabeled_blobs_adp(tmp_path, name="blobsu"):
 
 def test_clustering_path(tmp_path):
     adp = _unlabeled_blobs_adp(tmp_path)
-    outcome = run_package(str(adp), force_task="clustering", wall_clock_s=25, max_trials=8,
+    # 30 trials, not 8: cluster counts are sampled from 2..12, so a handful of
+    # draws only finds a good one by luck of the seed.
+    outcome = run_package(str(adp), force_task="clustering", wall_clock_s=25, max_trials=30,
                           max_rows=900, out_root=str(tmp_path / "runs"), seed=2)
     assert outcome.task.family is TaskFamily.CLUSTERING
+    assert outcome.task.primary_metric == "silhouette"
     # 3 well-separated blobs: silhouette should be high
     assert outcome.test_metrics["silhouette"] > 0.6
     assert outcome.final_kind == "single"

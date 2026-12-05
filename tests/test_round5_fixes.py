@@ -170,13 +170,13 @@ def test_bug2_unlabeled_rows_dropped(dirty_pkg):
 
 
 def test_bug3_metric_features_transforms_for_clustering():
-    from atom.core.evaluation import Evaluator
-    from atom.core.orchestrator.pipeline import fit_pipeline, PipelineSpec
-    from atom.core.task_inference import infer
-    from atom.registries.builtins import load_builtins
-    from atom.registries import find
     from atom.contract import Modality, ModuleKind, TaskFamily
     from atom.core.dataset import TabularMatrix
+    from atom.core.evaluation import Evaluator
+    from atom.core.orchestrator.pipeline import PipelineSpec, fit_pipeline
+    from atom.core.task_inference import infer
+    from atom.registries import find
+    from atom.registries.builtins import load_builtins
 
     load_builtins()
     rng = np.random.default_rng(0)
@@ -210,11 +210,11 @@ def test_bug3_metric_features_transforms_for_clustering():
 
 
 def test_bug3_all_error_batches_stop_early():
+    from atom.core.dataset import TabularMatrix
     from atom.core.evaluation import Evaluator
     from atom.core.orchestrator.budget import Budget
     from atom.core.orchestrator.search import MAX_ALL_ERROR_BATCHES, Orchestrator
     from atom.core.task_inference import infer
-    from atom.core.dataset import TabularMatrix
     from atom.registries.builtins import load_builtins
 
     load_builtins()
@@ -329,10 +329,10 @@ def test_class_balance_search_dim_and_effect():
     """class_balance is a search dim on every classifier and balanced
     sample_weight lifts macro-F1 on imbalanced multiclass; regressors ignore it."""
     import numpy as np
-    from atom.contract import Operation, RunContext
-    from atom.registries.methods.sklearn_supervised import (
-        HistGBClassifierM, RandomForestM, RidgeM)
     from sklearn.metrics import f1_score
+
+    from atom.contract import Operation, RunContext
+    from atom.registries.methods.sklearn_supervised import HistGBClassifierM, RandomForestM, RidgeM
 
     for cls in (HistGBClassifierM, RandomForestM):
         params = {p.name for p in cls().space().parameters}

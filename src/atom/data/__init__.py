@@ -13,7 +13,7 @@ __all__ = [
     "PackageSource",
     "Roles",
     "pack_csv",
-    "pack_timeseries_csv",
     "pack_images",
+    "pack_timeseries_csv",
     "parse_manifest",
 ]

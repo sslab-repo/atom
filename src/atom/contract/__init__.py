@@ -20,11 +20,12 @@ from atom.contract.types import (
 )
 
 __all__ = [
-    "Module",
+    "V1_BARRED_ADAPTATIONS",
     "Adaptation",
     "Declaration",
     "DetectionSetting",
     "Modality",
+    "Module",
     "ModuleKind",
     "Operation",
     "Paradigm",
@@ -35,5 +36,4 @@ __all__ = [
     "SearchSpace",
     "TaskFamily",
     "UnsupportedOperation",
-    "V1_BARRED_ADAPTATIONS",
 ]
