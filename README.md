@@ -142,34 +142,33 @@ metrics, and the final locked-test result:
 ```text
   ... (live search rungs above) ...
   finalizing: up to 5 candidates at full fidelity…
-  decision threshold tuned on val: 0.545 — test balanced_accuracy 0.747 -> 0.774 (report-only; the AMP outputs probabilities)
-  phases: load_s=0.0s  search_s=510.0s  finalize_s=1.1s  export_s=2.1s
-  AMP: deployable=True (2 ONNX graph(s), parity ok, selected ensemble)
+  phases: load_s=0.0s  search_s=510.0s  finalize_s=0.6s  export_s=0.8s
+  AMP: deployable=True (1 ONNX graph(s), parity ok, selected single)
   === all 17 methods searched — validation metrics at each method's best trial (sorted by roc_auc; * = in the final model) ===
-    * roc_auc=0.8802  acc=0.8203  bal_acc=0.7959  f1_macro=0.8003   extra-trees                      (267 trial(s))   -> final val 0.8782
-      roc_auc=0.8799  acc=0.8422  bal_acc=0.8329  f1_macro=0.8293   gradient-boosting                (155 trial(s))   -> final val 0.8482
-    * roc_auc=0.8788  acc=0.8189  bal_acc=0.8044  f1_macro=0.8033   random-forest                    (214 trial(s))   -> final val 0.8773
-      roc_auc=0.8637  acc=0.8272  bal_acc=0.7953  f1_macro=0.8044   neural-net-mlp                   (155 trial(s))
-      roc_auc=0.8626  acc=0.7819  bal_acc=0.7638  f1_macro=0.7619   support-vector-machine           (224 trial(s))
-      roc_auc=0.8621  acc=0.8148  bal_acc=0.7951  f1_macro=0.7966   quadratic-discriminant-analysis  (204 trial(s))
-      roc_auc=0.8620  acc=0.8066  bal_acc=0.7827  f1_macro=0.7857   linear-discriminant-analysis     (288 trial(s))
-      roc_auc=0.8607  acc=0.8066  bal_acc=0.7717  f1_macro=0.7806   k-nearest-neighbors              (207 trial(s))
-      roc_auc=0.8606  acc=0.7860  bal_acc=0.7859  f1_macro=0.7742   sgd-classifier                   (177 trial(s))
-      roc_auc=0.8598  acc=0.8093  bal_acc=0.7834  f1_macro=0.7881   logistic-regression              (266 trial(s))
-      roc_auc=0.8559  acc=0.7641  bal_acc=0.7626  f1_macro=0.7518   adaboost                         (175 trial(s))
-      roc_auc=0.8467  acc=0.7970  bal_acc=0.7771  f1_macro=0.7781   conv1d-classifier                (144 trial(s) @f0.33)
-      roc_auc=0.8331  acc=0.7942  bal_acc=0.7775  f1_macro=0.7764   gaussian-naive-bayes             (189 trial(s))
-      roc_auc=0.8221  acc=0.7641  bal_acc=0.7511  f1_macro=0.7438   lstm-classifier                  (145 trial(s) @f0.33)
-      roc_auc=0.8212  acc=0.8052  bal_acc=0.7629  f1_macro=0.7754   decision-tree                    (127 trial(s) @f0.33)
-      roc_auc=0.8121  acc=0.7819  bal_acc=0.7541  f1_macro=0.7579   hist-gradient-boosting           (137 trial(s) @f0.33)
-                      acc=0.7627  bal_acc=0.7229  f1_macro=0.7275   perceptron                       (141 trial(s) @f0.33)
+    * roc_auc=0.8850  acc=0.8258  bal_acc=0.7928  f1_macro=0.8019   random-forest                    (213 trial(s))   -> final val 0.8882
+      roc_auc=0.8828  acc=0.8230  bal_acc=0.8076  f1_macro=0.8074   extra-trees                      (270 trial(s))   -> final val 0.8786
+      roc_auc=0.8764  acc=0.8395  bal_acc=0.8034  f1_macro=0.8160   gradient-boosting                (152 trial(s))
+      roc_auc=0.8707  acc=0.8272  bal_acc=0.7911  f1_macro=0.8019   xgboost                          (181 trial(s))
+      roc_auc=0.8675  acc=0.8011  bal_acc=0.7751  f1_macro=0.7790   support-vector-machine           (198 trial(s))
+      roc_auc=0.8610  acc=0.8230  bal_acc=0.7947  f1_macro=0.8018   k-nearest-neighbors              (188 trial(s))
+      roc_auc=0.8607  acc=0.8107  bal_acc=0.7877  f1_macro=0.7912   linear-discriminant-analysis     (307 trial(s))
+      roc_auc=0.8604  acc=0.7915  bal_acc=0.7875  f1_macro=0.7787   logistic-regression              (262 trial(s))
+      roc_auc=0.8589  acc=0.7846  bal_acc=0.7821  f1_macro=0.7723   adaboost                         (172 trial(s))
+      roc_auc=0.8572  acc=0.8162  bal_acc=0.7894  f1_macro=0.7953   sgd-classifier                   (170 trial(s))
+      roc_auc=0.8556  acc=0.7956  bal_acc=0.7683  f1_macro=0.7729   lightgbm                         (133 trial(s))
+      roc_auc=0.8534  acc=0.8093  bal_acc=0.7919  f1_macro=0.7921   quadratic-discriminant-analysis  (191 trial(s))
+      roc_auc=0.8516  acc=0.8093  bal_acc=0.7721  f1_macro=0.7826   neural-net-mlp                   (151 trial(s))
+      roc_auc=0.8419  acc=0.8038  bal_acc=0.7943  f1_macro=0.7895   decision-tree                    (138 trial(s))
+      roc_auc=0.8349  acc=0.7984  bal_acc=0.7844  f1_macro=0.7813   gaussian-naive-bayes             (189 trial(s))
+      roc_auc=0.8236  acc=0.7709  bal_acc=0.7541  f1_macro=0.7518   hist-gradient-boosting           (130 trial(s) @f0.33)
+      roc_auc=0.7406  acc=0.7380  bal_acc=0.7406  f1_macro=0.7248   perceptron                       (135 trial(s) @f0.33)
   (sorted by cross-validated search score; '-> final val' = the finalist re-scored on the held-out val split after a full-data refit — the number selection used.)
   (* = chosen into the final model (greedy blend) by that held-out score, so it can rank differently from the leaderboard; the locked test set is scored once, on the final model only — see 'test' above.)
 === result ===
-  final    : ensemble   trials: 3219   elapsed: 513s
-  val      : roc_auc=0.8855
-  test     : accuracy=0.7500  balanced_accuracy=0.7465  f1_macro=0.7473  roc_auc=0.8090  decision_threshold=0.5454  balanced_accuracy_tuned=0.7743  f1_macro_tuned=0.7755
-  artifacts: runs/titanic-20260825-145909
+  final    : single   trials: 3185   elapsed: 511s
+  val      : roc_auc=0.8882
+  test     : accuracy=0.7500  balanced_accuracy=0.7465  f1_macro=0.7473  roc_auc=0.8142
+  artifacts: runs/titanic-20261205-122646
 ```
 
 **Reading it:**
@@ -178,11 +177,17 @@ metrics, and the final locked-test result:
   `@f0.33` tag means the method never reached full data, so its numbers rest on a
   subsample.
 - `-> final val` is the finalist re-scored on the held-out val split after a
-  full-data refit — the number model selection actually used. Note
-  `gradient-boosting` tops the leaderboard on cross-validated search score
-  (`0.8799`) but re-scores to `0.8482` at full fidelity, so it isn't picked.
-- `*` marks the methods in the final model (a **greedy ensemble**); it follows the
-  held-out score, so it can differ from the leaderboard order.
+  full-data refit — the number model selection actually used. Here
+  `random-forest` re-scores to `0.8882` and `extra-trees` to `0.8786`, so
+  random-forest is shipped.
+- `*` marks the method(s) in the final model: a single model in this run, a
+  **greedy ensemble** when blending beats the best single model on val. It follows
+  the held-out score, so it can differ from the leaderboard order.
+- Every method is ranked on the same metric. `perceptron` has no probabilities, so
+  its `roc_auc` comes from its hard labels (which equals its balanced accuracy).
+- The 17 methods are the 15 classical classifiers plus `xgboost` and `lightgbm`
+  (the `[boosted]` extra). The PyTorch sequence models (`conv1d`/`lstm`) join only
+  raw time-series packages, not a plain table like this one.
 - Per-method numbers are **validation** scores; the locked **test** set is scored
   once, on the final model only (`=== result ===`). Outputs land in
   `runs/<name>-<timestamp>/` (`model/pipeline.onnx` + `manifest.json`, `metrics.json`,
