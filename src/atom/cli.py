@@ -212,6 +212,8 @@ def _cmd_fetch(args: argparse.Namespace) -> int:
 
 def _cmd_pack(args: argparse.Namespace) -> int:
     if args.type == "timeseries":
+        if args.test or args.test_last:
+            raise SystemExit("--test / --test-last are not supported with --type timeseries")
         from atom.data import pack_timeseries_csv
         try:
             root = pack_timeseries_csv(args.csv, args.out, name=args.name, target=args.target,
@@ -222,21 +224,30 @@ def _cmd_pack(args: argparse.Namespace) -> int:
         print(f"wrote ADP: {root}  (type: timeseries -> per-sequence features)")
         return 0
     root = _pack_csv_with_help(args.csv, args.out, name=args.name, target=args.target,
-                               split=args.split, modality=args.type)
+                               split=args.split, modality=args.type,
+                               test_csv=args.test, test_last=args.test_last)
+    import json
+    from pathlib import Path
+
+    n = json.loads((Path(root) / "manifest.json").read_text())["counts"]["samples"]
     print(f"wrote ADP: {root}  (type: {args.type})")
+    print(f"  rows: train={n['train']:,}  val={n['val']:,}  test={n['test']:,}"
+          + ("  (test split fixed by --test / --test-last)"
+             if args.test or args.test_last else ""))
     return 0
 
 
-def _pack_csv_with_help(csv_path, out, name, target, split=None, modality="tabular"):
+def _pack_csv_with_help(csv_path, out, name, target, split=None, modality="tabular",
+                        test_csv=None, test_last=None):
     """pack_csv, but a wrong --target dies with the header + a suggestion
     instead of a traceback (grad-admissions: 'Chance of Admit ' vs no space)."""
     from atom.data import pack_csv
 
     try:
         return pack_csv(csv_path, out, name=name, target=target, split=split,
-                        modality=modality)
+                        modality=modality, test_csv=test_csv, test_last=test_last)
     except ValueError as exc:
-        if "--split" in str(exc) or "--type" in str(exc):  # bad flag: show plainly
+        if any(flag in str(exc) for flag in ("--split", "--type", "--test")):  # bad flag
             raise SystemExit(str(exc)) from exc
         if not (target and "not in CSV header" in str(exc)):
             raise
@@ -328,6 +339,12 @@ def main(argv: list[str] | None = None) -> int:
     p_pack.add_argument("--split", metavar="TRAIN/VAL/TEST",
                         help="split ratios e.g. 0.7/0.15/0.15, or 'auto' (size-based); "
                              "default 0.8/0.1/0.1")
+    p_pack.add_argument("--test", metavar="TEST_CSV",
+                        help="a second CSV (same columns) whose rows ARE the test split; "
+                             "the main CSV is then training data only (train + val)")
+    p_pack.add_argument("--test-last", metavar="N|FRACTION",
+                        help="use the LAST rows of the CSV, in file order, as the test split: "
+                             "a row count (300) or a fraction (0.3); the rest is train + val")
     p_pack.add_argument("--type", choices=["tabular", "text", "timeseries"], default="tabular",
                         help="declared input type (ADR-0008); routes methods at run time")
     p_pack.add_argument("--time", help="time column (required for --type timeseries)")

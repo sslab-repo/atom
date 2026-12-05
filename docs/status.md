@@ -1,6 +1,6 @@
 # ATOM — Initial Development Status
 
-Updated: 2026-12-05 · Suite: 118 tests green · `atom modules verify`: 32/32
+Updated: 2026-12-05 · Suite: 122 tests green · `atom modules verify`: 32/32
 · 2026-12 code review: selection, data-plane, export and provenance fixes — see
   "Invariants worth knowing" in docs/AGENT_CONTEXT.md and tests/test_review_fixes.py.
 · Reference dataset (CIC-IDS-2017, 623 MB zip) exercised at every milestone.

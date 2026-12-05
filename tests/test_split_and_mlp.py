@@ -99,3 +99,68 @@ def test_methods_filter_restricts_and_rejects_unknown(tmp_path):
     with pytest.raises(AtomError, match="unknown"):
         run_package(str(pkg), wall_clock_s=5, out_root=str(tmp_path / "r2"),
                     kb_root=str(tmp_path / "kb"), only_methods={"nope"})
+
+
+def _rows(path, n, start=0):
+    with path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["x", "y"])
+        for i in range(start, start + n):
+            w.writerow([i, i % 2])
+    return path
+
+
+def _ids(pkg, split):
+    return pkg.read_split(split).column("sample_id").to_pylist()
+
+
+def test_pack_test_last_keeps_the_last_rows_as_test(tmp_path):
+    """--test-last: the last rows of the file, in order, are the test split;
+    everything before them is train + val (no hashing into test)."""
+    src = _rows(tmp_path / "all.csv", 1000)
+    for spec, n_test in (("0.3", 300), (300, 300), ("125", 125)):
+        root = pack_csv(src, tmp_path / str(spec), name="p", target="y", test_last=spec)
+        with DatasetPackage.open(root) as pkg:
+            assert _ids(pkg, "test") == [f"all.csv#{i}" for i in range(1000 - n_test, 1000)]
+            rest = {int(s.split("#")[1]) for sp in ("train", "val") for s in _ids(pkg, sp)}
+            assert rest == set(range(1000 - n_test, 0 + 0)) | set(range(1000 - n_test))
+            assert len(_ids(pkg, "val")) > 0
+            assert pkg.manifest.split["test"] == {"last_rows": n_test}
+            pkg.verify_processed()
+
+
+def test_pack_separate_test_file_is_the_test_split(tmp_path):
+    train = _rows(tmp_path / "train.csv", 700)
+    test = tmp_path / "test.csv"            # same columns, different order
+    with test.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["y", "x"])
+        for i in range(700, 1000):
+            w.writerow([i % 2, i])
+    root = pack_csv(train, tmp_path, name="p", target="y", test_csv=test)
+    with DatasetPackage.open(root) as pkg:
+        t = pkg.read_split("test")
+        assert t.column("sample_id").to_pylist() == [f"test.csv#{i}" for i in range(300)]
+        assert t.column("x").to_pylist() == list(range(700, 1000))  # columns re-ordered
+        ids = _ids(pkg, "train") + _ids(pkg, "val")
+        assert len(ids) == 700 and all(s.startswith("train.csv#") for s in ids)
+        assert pkg.manifest.split["test"] == {"file": "test.csv"}
+        assert {f.name for f in pkg.manifest.files} == {"train.csv", "test.csv"}
+
+
+def test_pack_fixed_test_rejects_bad_input(tmp_path):
+    src = _rows(tmp_path / "all.csv", 50)
+    other = tmp_path / "other.csv"
+    other.write_text("x,z\n1,2\n")
+    for kw, msg in (({"test_last": "0"}, "row count"), ({"test_last": 50}, "leave both"),
+                    ({"test_last": "abc"}, "row count"), ({"test_csv": other}, "same columns"),
+                    ({"test_csv": other, "test_last": 5}, "alternatives")):
+        with pytest.raises(ValueError, match=msg):
+            pack_csv(src, tmp_path / "bad", name="p", target="y", **kw)
+
+
+def test_default_hash_split_still_fills_test(tmp_path):
+    root = pack_csv(_rows(tmp_path / "all.csv", 1000), tmp_path, name="p", target="y")
+    with DatasetPackage.open(root) as pkg:
+        counts = pkg.manifest.counts
+    assert 60 < counts["test"] < 140 and 60 < counts["val"] < 140 and counts["train"] > 700

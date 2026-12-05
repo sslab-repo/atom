@@ -116,6 +116,8 @@ atom pack <csv> [--target COL] [--name NAME] [--out DIR]
 | `--name NAME` | CSV stem | package name |
 | `--out DIR`, `-o` | `.` | output directory |
 | `--split TRAIN/VAL/TEST` | `0.8/0.1/0.1` | split ratios, e.g. `0.7/0.15/0.15` (normalized); or `auto` (size-based) |
+| `--test-last N\|FRACTION` | — | the **last** rows of the CSV, in file order, are the test split: a row count (`300`) or a fraction (`0.3`). See §7.9 |
+| `--test TEST_CSV` | — | a second CSV (same columns) whose rows are the test split; the main CSV is training data only. See §7.9 |
 | `--type` | `tabular` | declared input type: `tabular`, `text`, or `timeseries` (ADR-0008; images use `pack-images`). Routes methods at run time |
 | `--time COL` / `--group COL` | — | required with `--type timeseries`: the time (ordering) and sequence-id (grouping) columns |
 | `--ts-layout` | `features` | time-series representation: `features` (per-sequence summary stats, torch-free) or `raw` (padded sequences for the deep conv1d/lstm models) |
@@ -642,6 +644,27 @@ atom pack data.csv --target y --split auto              # size-based (see §3.1)
 A validation split is always kept (used to select the model), so all three
 fractions must be > 0. Confirm what was written with `atom inspect <pkg>`.
 
+**A fixed test set.** By default rows are assigned by a hash of their id, so the
+test split is a random-looking sample of the file. To test on specific rows
+instead:
+
+```bash
+# one file, training rows first: the LAST 30% (or the last 300 rows) is the test split
+atom pack data.csv --target y --test-last 0.3
+atom pack data.csv --target y --test-last 300
+
+# two files with the same columns: test.csv IS the test split
+atom pack train.csv --test test.csv --target y
+```
+
+The test split is then exactly those rows, in order; no other row can land in
+it. The remaining rows are the training data, of which a hashed slice is held
+out as the validation split (`--split`'s train:val proportion — 8:1 by default,
+e.g. `--split 0.9/0.1/0.1` for 9:1; the third number is ignored here). The
+model never trains on a test row. `atom pack` prints the resulting row counts,
+and the manifest records `split.test` (`{"last_rows": N}` or `{"file": ...}`).
+Not available with `--type timeseries`.
+
 ---
 
 ## 8. Sample commands (try it on public datasets)
@@ -817,6 +840,8 @@ Health check any install: `atom modules verify` (expect `28/28 ... pass`).
 
 ```
 atom pack <csv> --target COL [--split R] -o DIR CSV  -> ADP   (R=0.7/0.15/0.15 | auto)
+atom pack <csv> --target COL --test-last 0.3         last 30% of the rows = test split
+atom pack <train.csv> --test <test.csv> --target COL test.csv = test split
 atom pack <csv> --target COL --type timeseries --time T --group G [--ts-layout raw]
 atom fetch kaggle:<owner/ds> --target COL       Kaggle -> ADP   (needs [kaggle])
 atom pack-images <folder>                       image folder -> ADP

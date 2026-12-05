@@ -144,6 +144,38 @@ def _infer_arrow_type(values):
 TABULAR_MODALITIES = ("tabular", "text", "timeseries")
 
 
+def _resolve_test_last(spec, n_rows: int) -> int:
+    """--test-last: a row count ('300') or a fraction of the file ('0.3')."""
+    try:
+        value = float(spec)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"--test-last must be a row count or a fraction, got {spec!r}") from None
+    if 0 < value < 1:
+        return round(n_rows * value)
+    if value >= 1 and value == int(value):
+        return int(value)
+    raise ValueError(
+        f"--test-last must be a row count (>= 1) or a fraction in (0, 1), got {spec!r}")
+
+
+def _read_test_csv(path: Path, columns: list[str]) -> list[list[str]]:
+    """Rows of the --test CSV, re-ordered to the training file's column order.
+    The two files must have the same columns (order may differ)."""
+    with open_text_tolerant(path) as fh:
+        reader = csv.reader(fh)
+        header = _dedupe(next(reader, []))
+        if sorted(header) != sorted(columns):
+            missing = sorted(set(columns) - set(header))
+            extra = sorted(set(header) - set(columns))
+            raise ValueError(
+                f"--test file {path.name} must have the same columns as the training CSV"
+                + (f"; missing: {', '.join(missing)}" if missing else "")
+                + (f"; unexpected: {', '.join(extra)}" if extra else ""))
+        order = [header.index(c) for c in columns]
+        return [[r[i] if i < len(r) else "" for i in order] for r in reader if r]
+
+
 def pack_csv(
     csv_path: str | Path,
     out_dir: str | Path,
@@ -153,11 +185,19 @@ def pack_csv(
     split: str | None = None,
     modality: str = "tabular",
     source: dict | None = None,
+    test_csv: str | Path | None = None,
+    test_last: str | int | float | None = None,
 ) -> Path:
     """Build an ADP folder from one CSV. Returns the package root path.
 
     split: train/val/test ratios — None (default 80/10/10), 'auto' (size-based),
     or 'TRAIN/VAL/TEST' e.g. '0.7/0.15/0.15'.
+    test_csv / test_last: a FIXED test split instead of a hashed one —
+    `test_csv` is a second CSV (same columns) whose rows are the test split;
+    `test_last` makes the LAST rows of this CSV the test split, as a row count
+    (`300`) or a fraction of the file (`0.3`). Every other row is training
+    data, divided train/val by `split`'s train:val ratio (ATOM always needs a
+    validation split to select the model; its test ratio is ignored).
     modality: declared input type (ADR-0008) — 'tabular' (default), 'text', or
     'timeseries'. Recorded in the manifest; drives which methods a run uses.
     source: optional provenance dict recorded under dataset.source (e.g. how a
@@ -185,23 +225,59 @@ def pack_csv(
         if target is not None and target not in columns:
             raise ValueError(f"target column {target!r} not in CSV header")
         all_columns = columns + [id_column]
-        records = list(reader)   # materialize so 'auto' can size the split
-        ratios, split_mode = resolve_split(split, len(records))
-        buckets = {s: {c: [] for c in all_columns} for s in ratios}
-        counts = {s: 0 for s in ratios}
-        label_counts: dict[str, int] = {}
-        tgt_idx = columns.index(target) if target is not None else -1
-        for idx, record in enumerate(records):
-            sid = f"{csv_path.name}#{idx}"
+        # materialize so 'auto' can size the split; blank lines are not rows
+        records = [r for r in reader if r]
+
+    # (source file name, row index in that file, record) for every sample, and
+    # the position from which samples are the FIXED test split (None = hashed).
+    samples = [(csv_path.name, i, r) for i, r in enumerate(records)]
+    test_from, test_origin, test_raw = None, None, None
+    if test_csv is not None and test_last is not None:
+        raise ValueError("--test and --test-last are alternatives: give one of them")
+    if test_csv is not None:
+        test_path = Path(test_csv)
+        if test_path.name == csv_path.name:
+            raise ValueError(
+                "--test file must have a different file name than the training CSV")
+        test_records = _read_test_csv(test_path, columns)
+        test_from, test_origin = len(samples), {"file": test_path.name}
+        samples += [(test_path.name, i, r) for i, r in enumerate(test_records)]
+        test_raw = root / "raw" / test_path.name
+        shutil.copyfile(test_path, test_raw)
+    elif test_last is not None:
+        n_test = _resolve_test_last(test_last, len(samples))
+        test_from, test_origin = len(samples) - n_test, {"last_rows": n_test}
+    if test_from is not None and not 0 < test_from < len(samples):
+        raise ValueError("--test/--test-last must leave both training rows and test rows")
+
+    ratios, split_mode = resolve_split(split, len(samples))
+    if test_from is not None:
+        # train:val keeps the requested proportion; nothing hashes into test
+        p_train = ratios["train"] / (ratios["train"] + ratios["val"])
+        hash_ratios = {"train": p_train, "val": 1.0 - p_train, "test": 0.0}
+        split_mode += "+fixed-test"
+    else:
+        hash_ratios = ratios
+    buckets = {s: {c: [] for c in all_columns} for s in ratios}
+    counts = {s: 0 for s in ratios}
+    label_counts: dict[str, int] = {}
+    tgt_idx = columns.index(target) if target is not None else -1
+    for pos, (src_name, idx, record) in enumerate(samples):
+        sid = f"{src_name}#{idx}"
+        if test_from is None:
             sp = _hash_split(sid, ratios)
-            counts[sp] += 1
-            bucket = buckets[sp]
-            for i, col in enumerate(columns):
-                bucket[col].append(record[i] if i < len(record) else "")
-            bucket[id_column].append(sid)
-            if target is not None:
-                v = (record[tgt_idx] if tgt_idx < len(record) else "").strip()
-                label_counts[v] = label_counts.get(v, 0) + 1
+        elif pos >= test_from:
+            sp = "test"  # fixed: by position, never by hash
+        else:
+            sp = "train" if _hash_split(sid, hash_ratios) == "train" else "val"
+        counts[sp] += 1
+        bucket = buckets[sp]
+        for i, col in enumerate(columns):
+            bucket[col].append(record[i] if i < len(record) else "")
+        bucket[id_column].append(sid)
+        if target is not None:
+            v = (record[tgt_idx] if tgt_idx < len(record) else "").strip()
+            label_counts[v] = label_counts.get(v, 0) + 1
 
     # typed schema from ALL values of each column (ADR-0003: processed is typed)
     types = {}
@@ -231,13 +307,20 @@ def pack_csv(
         pq.write_table(table, dest, compression="snappy")
         checksums[f"processed/{split_name}.parquet"] = _sha256_file(dest)
     checksums[f"raw/{csv_path.name}"] = _sha256_file(raw_dest)
+    if test_raw is not None:
+        checksums[f"raw/{test_raw.name}"] = _sha256_file(test_raw)
 
+    total = sum(counts.values())
+    split_method = "hash" if test_from is None else "fixed-test+hash"
+    split_ratios = ({k: round(v, 6) for k, v in ratios.items()} if test_from is None
+                    else {k: round(counts[k] / total, 6) for k in ratios})  # as realized
     split_doc = {
         "version": "split_v1",
-        "method": "hash",
+        "method": split_method,
         "mode": split_mode,
         "seed": SPLIT_SEED,
-        "ratios": {k: round(v, 6) for k, v in ratios.items()},
+        "ratios": split_ratios,
+        **({"test": test_origin} if test_origin else {}),
         "id_scheme": "<raw file name>#<0-based row index>",
         "counts": {**counts, "total": sum(counts.values())},
         "ids_included": False,
@@ -252,7 +335,8 @@ def pack_csv(
             **({"source": source} if source else {}),
             "dataset_type": "supervised" if target else "unlabeled",
         },
-        "counts": {"files": 1, "samples": split_doc["counts"]},
+        "counts": {"files": 2 if test_raw is not None else 1,
+                   "samples": split_doc["counts"]},
         "schema": {
             "mode": "tabular",
             "id_column": id_column,
@@ -268,18 +352,20 @@ def pack_csv(
         "labels": (
             [{"column": target, "classes": dict(sorted(label_counts.items()))}] if target else []
         ),
-        "split": {"method": "hash", "mode": split_mode, "seed": SPLIT_SEED,
-                  "ratios": {k: round(v, 6) for k, v in ratios.items()},
+        "split": {"method": split_method, "mode": split_mode, "seed": SPLIT_SEED,
+                  "ratios": split_ratios,
+                  **({"test": test_origin} if test_origin else {}),
                   "file": "splits/split_v1.json"},
         "files": [
             {
-                "name": csv_path.name,
-                "path": f"raw/{csv_path.name}",
-                "size_bytes": raw_dest.stat().st_size,
-                "sha256": checksums[f"raw/{csv_path.name}"],
+                "name": f.name,
+                "path": f"raw/{f.name}",
+                "size_bytes": f.stat().st_size,
+                "sha256": checksums[f"raw/{f.name}"],
                 "detected_type": "csv",
                 "role": "data",
             }
+            for f in ([raw_dest] + ([test_raw] if test_raw is not None else []))
         ],
         "checksums": checksums,
     }
